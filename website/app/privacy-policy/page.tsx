@@ -72,6 +72,23 @@ export default function PrivacyPolicyPage() {
             She fetches data from the app when a request needs it. She does not copy your whole
             account. See the section on connected apps and Google below.
           </p>
+          <p>
+            She also looks in on your connected apps on her own, a few times a day, to see
+            whether anything new there needs you soon, such as a message waiting on your answer
+            or something due. On these visits she only reads. She does not reply, edit, accept
+            or change anything. If she finds something she tells you in the &quot;From aanya&quot;
+            chat and, on the phone app, with a notification. You can turn this off under Memory,
+            in &quot;Looking out for&quot;.
+          </p>
+          <h3>Notifications on your phone</h3>
+          <p>
+            If you allow notifications in the phone app, we store a device token for your phone
+            so aanya can reach it. Notifications are delivered through Google&apos;s Firebase
+            Cloud Messaging, which receives the token and the text of the notification. The
+            token is removed when you sign out. On the phone, speech you dictate is turned into
+            text by your phone&apos;s own speech recognition (Apple&apos;s or Google&apos;s),
+            which may process the audio on their servers depending on your phone.
+          </p>
           <h3>What we do not collect</h3>
           <p>
             This website has no analytics, no advertising trackers and no third-party cookies.
@@ -108,7 +125,8 @@ export default function PrivacyPolicyPage() {
             <li>
               <strong>What she reads:</strong> the names of your spaces and direct messages,
               their members, and messages in them, when you ask something that needs them (for
-              example &quot;what did the design team decide yesterday?&quot;).
+              example &quot;what did the design team decide yesterday?&quot;), and when she
+              looks in on your connected apps to tell you about something that needs you.
             </li>
             <li>
               <strong>What she does with it:</strong> she uses it to answer that request and
