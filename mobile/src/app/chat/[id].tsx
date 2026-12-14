@@ -123,7 +123,7 @@ export default function Chat() {
   const seq = useRef(0);
   // Messages sent from here whose reply is still on its way. A refresh of the
   // saved conversation must not drop them: the server may not have them yet.
-  const sending = useRef(new Map<string, { mine: string; text: string; saved?: boolean }>());
+  const sending = useRef(new Map<string, { mine: string; text: string; saved?: boolean; answered?: boolean }>());
   const key = () => `m${Date.now()}-${seq.current++}`;
 
   useEffect(() => {
@@ -184,7 +184,8 @@ export default function Chat() {
       const live = await stillRunning(id);
       // Right after a reply ends the server may still list that turn as being
       // written for a moment; only running helpers count then.
-      setRemote(replyJustEnded ? live === true : res.working || (live === null ? res.maybe : live));
+      const mineAnswered = sending.current.size > 0 && [...sending.current.values()].every((x) => x.answered);
+      setRemote(replyJustEnded || mineAnswered ? live === true : res.working || (live === null ? res.maybe : live));
     } catch (e) {
       if (!quiet) setMsgs([{ key: 'err', who: 'aanya', text: plainError(e), problem: true }]);
     } finally {
@@ -319,7 +320,9 @@ export default function Chat() {
               answered = true;
               partial = String(e.answer || '');
               paint({ images: imageIds(e.attachments), connect: wants.length ? wants.slice() : undefined });
-              if (sending.current.size <= 1) setBusy(false);
+              const sent = sending.current.get(replyKey);
+              if (sent) sent.answered = true;
+              if ([...sending.current.values()].every((x) => x.answered)) setBusy(false);
               Haptics.selectionAsync().catch(() => {});
               loadQuestions(id);
             } else if (e.type === 'task') {
