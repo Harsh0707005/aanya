@@ -1,6 +1,7 @@
-name: Mobile Android APK
+name: Mobile Android
 
-# Builds the phone app's Android APK on GitHub's own machine (it already has
+# Builds the phone app for Android on GitHub's own machine: an APK to install
+# directly and an AAB (app bundle) to upload to Google Play. (It already has
 # Java and the Android SDK), so nothing has to be installed locally and the
 # source is not sent to any other build service.
 #
@@ -51,6 +52,15 @@ jobs:
       - name: Generate the Android project
         run: npx expo prebuild --platform android --no-install
 
+      - name: Number this build
+        # Google Play refuses an upload whose version code it has seen before,
+        # so every run gets a higher one.
+        run: |
+          CODE=$((100 + GITHUB_RUN_NUMBER))
+          sed -i -E "s/versionCode [0-9]+/versionCode $CODE/" android/app/build.gradle
+          grep -n "versionCode" android/app/build.gradle
+          echo "Version code $CODE" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Use the release key when one is set
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -87,9 +97,9 @@ jobs:
           PY
           echo "Signed with the release key." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build the APK
+      - name: Build the APK and the Play bundle
         working-directory: mobile/android
-        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
+        run: ./gradlew assembleRelease bundleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
 
       - name: Name it
         id: name
@@ -97,12 +107,21 @@ jobs:
           VERSION=$(node -p "require('./app.json').expo.version")
           OUT="aanya-$VERSION-$(git rev-parse --short HEAD).apk"
           cp android/app/build/outputs/apk/release/app-release.apk "$OUT"
+          cp android/app/build/outputs/bundle/release/app-release.aab "${OUT%.apk}.aab"
           echo "file=$OUT" >> "$GITHUB_OUTPUT"
+          echo "bundle=${OUT%.apk}.aab" >> "$GITHUB_OUTPUT"
           echo "Built $OUT ($(du -h "$OUT" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
           name: aanya-android
           path: mobile/${{ steps.name.outputs.file }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aanya-android-bundle
+          path: mobile/${{ steps.name.outputs.bundle }}
           retention-days: 30
           if-no-files-found: error
