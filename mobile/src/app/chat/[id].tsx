@@ -121,6 +121,9 @@ export default function Chat() {
   const started = useRef(false);
   const sendRef = useRef<(text: string, files: Upload[]) => void>(() => {});
   const seq = useRef(0);
+  // Messages sent from here whose reply is still on its way. A refresh of the
+  // saved conversation must not drop them: the server may not have them yet.
+  const sending = useRef(new Map<string, { mine: string; text: string; saved?: boolean }>());
   const key = () => `m${Date.now()}-${seq.current++}`;
 
   useEffect(() => {
@@ -137,7 +140,7 @@ export default function Chat() {
 
   // Reads the newest page of the saved conversation. Also tells us whether she
   // is still working on something from an earlier visit.
-  const loadHistory = useCallback(async (id: string, quiet = false) => {
+  const loadHistory = useCallback(async (id: string, quiet = false, replyJustEnded = false) => {
     try {
       // The page may already be on its way: tapping a chat starts the fetch
       // before this screen exists.
@@ -154,17 +157,34 @@ export default function Chat() {
         if (out.some(isNew)) Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         // Keep the same object for a message that has not changed, so its row
         // is not drawn again on every check.
-        return out.map((x) => {
+        let merged = out.map((x) => {
           if (isNew(x)) return { ...x, fresh: true };
           const old = prev.get(x.key);
           return old && old.text === x.text ? old : x;
         });
+        // Put back what was sent from here and is not answered yet. If the
+        // server already saved that turn with its answer, its copy wins.
+        for (const [replyKey, s] of sending.current) {
+          const at = merged.map((x) => x.who === 'you' && x.text === s.text).lastIndexOf(true);
+          if (at >= 0 && merged.slice(at + 1).some((x) => x.who === 'aanya')) {
+            s.saved = true;
+            continue;
+          }
+          if (at >= 0) merged = merged.filter((_, i) => i !== at); // the server's unanswered copy
+          const mine = prev.get(s.mine);
+          const reply = prev.get(replyKey);
+          if (mine) merged.push(mine);
+          if (reply) merged.push(reply);
+        }
+        return merged;
       });
       // The server's live list of running work decides. The saved record is
       // only a fallback for when that list can't be read: it can stay marked
       // unfinished after the work is done, which left this line up for good.
       const live = await stillRunning(id);
-      setRemote(res.working || (live === null ? res.maybe : live));
+      // Right after a reply ends the server may still list that turn as being
+      // written for a moment; only running helpers count then.
+      setRemote(replyJustEnded ? live === true : res.working || (live === null ? res.maybe : live));
     } catch (e) {
       if (!quiet) setMsgs([{ key: 'err', who: 'aanya', text: plainError(e), problem: true }]);
     } finally {
@@ -249,6 +269,7 @@ export default function Chat() {
       const sentNames = files.filter((f) => !String(f.content_type || '').startsWith('image/')).map((f) => f.filename);
       const mine: Msg = { key: key(), who: 'you', text, fresh: true, files: sentNames.length ? sentNames : undefined };
       const replyKey = key();
+      sending.current.set(replyKey, { mine: mine.key, text });
       setMsgs((m) => [...m, mine]);
       setBusy(true);
       let id = cid;
@@ -256,6 +277,7 @@ export default function Chat() {
       let frame: any = null;
       const paint = (final?: Partial<Msg>) => {
         const body = partial;
+        if (sending.current.get(replyKey)?.saved) return; // the saved copy is already shown
         setMsgs((m) => {
           const at = m.findIndex((x) => x.key === replyKey);
           const next: Msg = { key: replyKey, who: 'aanya', text: body, fresh: true, ...final };
@@ -297,7 +319,7 @@ export default function Chat() {
               answered = true;
               partial = String(e.answer || '');
               paint({ images: imageIds(e.attachments), connect: wants.length ? wants.slice() : undefined });
-              setBusy(false);
+              if (sending.current.size <= 1) setBusy(false);
               Haptics.selectionAsync().catch(() => {});
               loadQuestions(id);
             } else if (e.type === 'task') {
@@ -330,13 +352,16 @@ export default function Chat() {
           paint({ problem: true });
         }
       } finally {
-        setBusy(false);
-        setBackground(0);
-        setUsing(null);
+        sending.current.delete(replyKey);
+        // Another message sent meanwhile may still be waiting for its reply.
+        if (sending.current.size === 0) {
+          setBusy(false);
+          setBackground(0);
+          setUsing(null);
+        }
         // Work from this or an earlier message may still be going after the
         // reply ends; if so the chat keeps waiting for it.
-        if (id) stillRunning(id).then((on) => setRemote(on === true));
-        if (id) loadHistory(id, true);
+        if (id) loadHistory(id, true, true);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
