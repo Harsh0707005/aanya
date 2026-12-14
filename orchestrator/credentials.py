@@ -131,6 +131,7 @@ _PLATFORM_PREFIXES = (
     "GEMINI_", "RESEND_",
     # the operator's Composio project; per-user isolation is the Composio user id
     "COMPOSIO_",
+    "FIREBASE_",
     # the business's own WhatsApp number/token — platform transport infra (like
     # GITHUB_WEBHOOK_SECRET), used to reply to EVERY user incl. non-owners, so it
     # must stay visible in any user context (not a per-user integration secret).

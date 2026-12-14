@@ -643,6 +643,13 @@ def deliver(message: str, title: str = "") -> tuple[str | None, int | None]:
         })
     except Exception:  # noqa: BLE001
         pass
+    try:
+        # The app may be closed: her note also goes to the phone.
+        from . import push
+
+        push.send_later(str(user_scope.effective_user_id()), title or "aanya", message, conversation_id=cid, kind="initiative")
+    except Exception:  # noqa: BLE001
+        pass
     return cid, exchange_id
 
 

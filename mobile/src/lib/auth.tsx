@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { stopPush } from './push';
 import { api, loadSavedUser, loadToken, saveToken, saveUser, setSignedOutHandler } from './api';
 
 export type User = { id: string; email: string; display_name: string; status: string; is_admin?: boolean };
@@ -75,6 +76,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       },
       signOut: async () => {
         try {
+          await stopPush();
           await api('/auth/logout', { method: 'POST' });
         } catch {
           // Signing out locally is what matters.

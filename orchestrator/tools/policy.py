@@ -51,6 +51,7 @@ OWNER_ONLY = "owner_only"
 
 # ---- the classification table ---------------------------------------------
 _PLATFORM = {
+    "notify_user",
     # memory + notes
     "remember", "search_memory", "update_memory", "forget", "site_note", "app_note", "query_actions",
     # a WhatsApp user saving their own name/email during onboarding

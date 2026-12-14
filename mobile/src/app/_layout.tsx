@@ -9,6 +9,7 @@ import { KeyboardProvider } from 'react-native-keyboard-controller';
 import Animated, { useReducedMotion } from 'react-native-reanimated';
 import { Spark } from '@/components/Spark';
 import { AuthProvider, useAuth } from '@/lib/auth';
+import { startPush } from '@/lib/push';
 import { useTheme } from '@/theme';
 
 function Gate() {
@@ -61,6 +62,20 @@ function Gate() {
       <Spark size={64} once />
     </Animated.View>
   ) : null;
+
+  // Once signed in, this phone can be reached when the app is closed. Tapping
+  // a notification opens the chat it is about.
+  const signedIn = !!user;
+  useEffect(() => {
+    if (!signedIn) return;
+    let stop = () => {};
+    let gone = false;
+    startPush((id) => router.push({ pathname: '/chat/[id]', params: { id } })).then((s) => (gone ? s() : (stop = s)));
+    return () => {
+      gone = true;
+      stop();
+    };
+  }, [signedIn, router]);
 
   if (!appReady) return <View style={{ flex: 1, backgroundColor: t.bg }}>{launch}</View>;
   const sheet = { presentation: 'formSheet' as const, sheetGrabberVisible: true, sheetCornerRadius: 26, headerShown: false, contentStyle: { backgroundColor: t.bg } };

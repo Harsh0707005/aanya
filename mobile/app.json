@@ -68,6 +68,14 @@
             "com.google.android.googlequicksearchbox"
           ]
         }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/notification-icon.png",
+          "color": "#C2542D",
+          "defaultChannel": "aanya"
+        }
       ]
     ],
     "experiments": {

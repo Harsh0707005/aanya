@@ -599,6 +599,31 @@ def _emit_terminal(kind: str, task: Task, source: str | None = None, conversatio
         _emit(kind, task)
     if source:
         _persist_chat_trail(task, source, conversation_id)
+    _notify_phone(kind, task, conversation_id)
+
+
+def _notify_phone(kind: str, task: Task, conversation_id: str | None) -> None:
+    """A finished task is also sent to the person's phone, in case the app is
+    closed. Her own self-started checks send their note themselves, and a
+    cancelled task says nothing. Best-effort."""
+    try:
+        if kind not in ("done", "failed"):
+            return
+        if normalize_source_kind(getattr(task, "source_kind", "task")) == "initiative":
+            return
+        from .. import push, user_scope
+
+        uid = getattr(task, "user_id", None)
+        key = str(uid if uid is not None else user_scope.OWNER_USER_ID)
+        if kind == "done":
+            body = (task.result or "").strip() or "It's finished."
+            title = task.title or "Done"
+        else:
+            body = "That didn't work out. Open the chat to see what happened."
+            title = task.title or "aanya"
+        push.send_later(key, title, body, conversation_id=conversation_id or getattr(task, "conversation_id", None), kind="task")
+    except Exception:
+        pass
 
 
 def _worker_attachments(source: str, conversation_id: str | None) -> list:
