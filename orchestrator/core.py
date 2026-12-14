@@ -151,7 +151,7 @@ def _disclosure_mode() -> str:
 # ~50k tokens of a ~68k-token prompt, and gpt-5 spends 6-11 s on that prompt
 # where it spends ~1 s on a small one; stubs cut the prompt roughly in half.
 _CORE_TOOLS = frozenset({
-    "web_search", "read_file", "make_file", "send_file", "view_image", "screen_capture",
+    "everyday", "notify_user", "web_search", "read_file", "make_file", "send_file", "view_image", "screen_capture",
     "remember", "search_memory", "update_memory", "forget",
     "run_shell", "workspace_shell", "wait_for", "web_api_call", "remote_shell", "machines",
     "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_fill_form",

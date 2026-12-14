@@ -1,0 +1,205 @@
+"""everyday: quick facts in one call. The network is faked throughout."""
+import pytest
+
+from orchestrator.tools import everyday as ev
+from orchestrator.tools.registry import all_schemas
+
+PLACE = {"results": [{"name": "Pune", "admin1": "Maharashtra", "country": "India", "latitude": 18.5, "longitude": 73.8, "timezone": "Asia/Kolkata"},
+                     {"name": "Pune", "admin1": "Elsewhere", "country": "Nowhere", "latitude": 1, "longitude": 1, "timezone": "UTC"}]}
+FORECAST = {"current": {"time": "2026-12-15T09:00", "temperature_2m": 24.1, "apparent_temperature": 25.0, "relative_humidity_2m": 55,
+                        "weather_code": 2, "wind_speed_10m": 9.0},
+            "daily": {"time": ["2026-12-15", "2026-12-16"], "weather_code": [2, 61], "temperature_2m_max": [30.1, 28.0],
+                      "temperature_2m_min": [16.0, 17.2], "precipitation_probability_max": [5, 70],
+                      "sunrise": ["2026-12-15T06:58", "2026-12-16T06:59"], "sunset": ["2026-12-15T18:01", "2026-12-16T18:01"]}}
+
+
+@pytest.fixture
+def net(monkeypatch):
+    calls = []
+
+    def fake(url, params=None, ttl=600.0):
+        calls.append((url, params))
+        if "geocoding" in url:
+            return PLACE if (params or {}).get("name", "").lower() != "atlantis" else {}
+        if "forecast" in url:
+            return FORECAST
+        if "open.er-api.com" in url:
+            return {"result": "success", "rates": {"INR": 92.5, "EUR": 0.93}, "time_last_update_utc": "Mon, 14 Dec 2026 00:02:31 +0000"}
+        if "nager" in url:
+            return [{"date": "2026-01-01", "name": "New Year's Day"}, {"date": "2026-12-25", "name": "Christmas Day"}]
+        raise AssertionError(url)
+
+    monkeypatch.setattr(ev, "_get", fake)
+    return calls
+
+
+def test_weather_gives_now_and_the_days_with_its_source(net):
+    out = ev._everyday(action="weather", place="Pune", days=2)
+    assert "Pune, Maharashtra, India" in out and "24.1°C" in out and "partly cloudy" in out
+    assert "70% chance of rain" in out and "sunrise 06:58" in out and "Open-Meteo" in out
+    assert ev._everyday(action="weather", place="Atlantis").startswith("error:")
+    assert "°F" in ev._everyday(action="weather", place="Pune", units="imperial")
+
+
+def test_a_country_after_the_comma_picks_that_match(net):
+    assert ev._place("Pune, Nowhere")["country"] == "Nowhere"
+    assert ev._place("Pune")["country"] == "India"
+
+
+def test_time_takes_zones_abbreviations_and_places(net):
+    out = ev._everyday(action="time", places=["Asia/Tokyo", "PST", "Pune"])
+    assert "Asia/Tokyo" in out and "UTC+09:00" in out and "America/Los_Angeles" in out and "Asia/Kolkata" in out
+    moved = ev._everyday(action="time", places=["Asia/Tokyo"], at="15:00", place="Europe/London")
+    assert "When it is 15:00" in moved and ("00:00" in moved or "23:00" in moved)
+    assert ev._everyday(action="time").startswith("error:")
+
+
+def test_currency_converts_and_says_where_the_rate_is_from(net):
+    out = ev._everyday(action="currency", amount=100, source="usd", target="inr")
+    assert "100.00 USD = 9,250.00 INR" in out and "open.er-api.com" in out
+    assert ev._everyday(action="currency", amount=1, source="dollars", target="inr").startswith("error:")
+
+
+def test_currency_falls_back_to_the_second_source(monkeypatch):
+    def fake(url, params=None, ttl=600.0):
+        if "open.er-api.com" in url:
+            raise RuntimeError("down")
+        return {"rates": {"INR": 92.0}, "date": "2026-12-14"}
+
+    monkeypatch.setattr(ev, "_get", fake)
+    assert "Frankfurter" in ev._everyday(action="currency", amount=2, source="USD", target="INR")
+
+
+@pytest.mark.parametrize("value,source,target,expect", [
+    (5, "miles", "km", "8.04672 km"), (72, "F", "celsius", "22.22 °C"), (0, "C", "K", "273.15 K"),
+    (10, "kg", "lbs", "22.0462 lb"), (1, "GB", "MB", "1,000 MB"), (1, "GiB", "MiB", "1,024 MiB"),
+    (90, "minutes", "hours", "1.5 h"), (100, "km/h", "mph", "62.1371 mph"),
+])
+def test_units(value, source, target, expect):
+    assert expect in ev._everyday(action="units", value=value, source=source, target=target)
+
+
+def test_units_refuses_a_mismatch_and_an_unknown_unit():
+    assert "can't become" in ev._everyday(action="units", value=3, source="kg", target="km")
+    assert ev._everyday(action="units", value=3, source="smoots", target="km").startswith("error:")
+
+
+def test_dates():
+    assert "11 days (1 week and 4 days)" in ev._everyday(action="date", start="2026-12-14", end="25 Dec 2026")
+    assert "Friday 29 January 2027" in ev._everyday(action="date", start="2026-12-15", add_days=45)
+    assert "is a Sunday" in ev._everyday(action="date", start="14 Feb 2027")
+    assert "going back" in ev._everyday(action="date", start="2026-12-25", end="2026-12-20")
+    assert "today taken as" in ev._everyday(action="date", start="today", end="2027-01-01")
+    assert ev._everyday(action="date", start="someday").startswith("error:")
+
+
+@pytest.mark.parametrize("expression,expect", [("18% of 2450", "= 441"), ("(1200 + 350) * 1.18", "= 1,829"), ("2^10", "= 1,024"), ("7 × 6", "= 42")])
+def test_calculate(expression, expect):
+    assert ev._everyday(action="calculate", expression=expression).endswith(expect)
+
+
+@pytest.mark.parametrize("bad", ["__import__('os').system('id')", "open('/etc/passwd')", "9**9**9", "1/0", "x + 1", ""])
+def test_calculate_only_does_arithmetic(bad):
+    assert ev._everyday(action="calculate", expression=bad).startswith("error:")
+
+
+def test_holidays(net):
+    out = ev._everyday(action="holidays", country="us", year=2026)
+    assert "Christmas Day" in out and "Nager.Date" in out
+    assert ev._everyday(action="holidays", country="India").startswith("error:")
+
+
+def test_a_service_that_is_down_is_an_error_not_a_crash(monkeypatch):
+    import requests
+
+    def down(*a, **k):
+        raise requests.ConnectionError("no")
+
+    monkeypatch.setattr(ev, "_get", down)
+    assert ev._everyday(action="weather", place="Pune").startswith("error:")
+    assert ev._everyday(action="nonsense").startswith("error:")
+
+
+def test_it_is_registered_for_everyone_and_always_fully_described():
+    from orchestrator import core
+    from orchestrator.tools import policy
+
+    schema = next(s for s in all_schemas() if s["name"] == "everyday")
+    assert schema["parameters"]["required"] == ["action"]
+    from types import SimpleNamespace
+
+    assert "everyday" in core._CORE_TOOLS and policy.classify(SimpleNamespace(name="everyday")) == policy.PLATFORM
+
+
+def test_define_about_air_and_distance(monkeypatch):
+    def fake(url, params=None, ttl=600.0):
+        if "dictionaryapi" in url:
+            return [{"word": "ephemeral", "phonetic": "/e/", "meanings": [{"partOfSpeech": "adjective", "synonyms": ["fleeting"],
+                     "definitions": [{"definition": "Lasting a short time.", "example": "an ephemeral joy"}]}]}]
+        if "w/api.php" in url:
+            return {"query": {"search": [{"title": "Mount Everest"}]}}
+        if "page/summary" in url:
+            return {"title": "Mount Everest", "description": "Earth's highest mountain", "extract": "Mount Everest is 8,849 m high.",
+                    "content_urls": {"desktop": {"page": "https://en.wikipedia.org/wiki/Mount_Everest"}}}
+        if "geocoding" in url:
+            far = (params or {}).get("name") == "Mumbai"
+            return {"results": [{"name": (params or {}).get("name"), "country": "India", "latitude": 19.07 if far else 18.52,
+                                 "longitude": 72.87 if far else 73.85, "timezone": "Asia/Kolkata"}]}
+        if "air-quality" in url:
+            return {"current": {"us_aqi": 126, "pm2_5": 45.8, "pm10": 52.4, "uv_index": 3}}
+        if "osrm" in url:
+            return {"routes": [{"distance": 148000, "duration": 9900}]}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(ev, "_get", fake)
+    assert "Lasting a short time." in ev._everyday(action="define", word="ephemeral") and "fleeting" in ev._everyday(action="define", word="ephemeral")
+    about = ev._everyday(action="about", topic="how tall is everest")
+    assert "8,849 m" in about and "Wikipedia" in about
+    assert "AQI 126" in ev._everyday(action="air", place="Pune") and "unhealthy for sensitive people" in ev._everyday(action="air", place="Pune")
+    d = ev._everyday(action="distance", origin="Pune", destination="Mumbai")
+    assert "straight line" in d and "by road about 148 km" in d and "2 h 45 min" in d
+
+
+def test_crypto_and_stock(monkeypatch):
+    def fake(url, params=None, ttl=600.0):
+        if "coingecko.com/api/v3/search" in url:
+            return {"coins": [{"id": "ethereum-classic", "name": "Ethereum Classic", "symbol": "ETC", "market_cap_rank": 30},
+                              {"id": "ethereum", "name": "Ethereum", "symbol": "ETH", "market_cap_rank": 2}]}
+        if "simple/price" in url:
+            return {"ethereum": {"inr": 130834, "inr_24h_change": -3.57}}
+        if "finance/search" in url:
+            return {"quotes": [{"symbol": "RELIANCE.NS", "longname": "Reliance Industries Limited", "exchDisp": "NSE"}]}
+        if "finance/chart" in url:
+            return {"chart": {"result": [{"meta": {"regularMarketPrice": 1283.7, "chartPreviousClose": 1284.7, "currency": "INR",
+                    "fullExchangeName": "NSE", "regularMarketTime": 1797242938, "fiftyTwoWeekLow": 1100, "fiftyTwoWeekHigh": 1611.8}}]}}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(ev, "_get", fake)
+    c = ev._everyday(action="crypto", coin="eth", target="INR")
+    assert "Ethereum (ETH): 130,834 INR" in c and "-3.57%" in c
+    s = ev._everyday(action="stock", symbol="reliance")
+    assert "Reliance Industries Limited (RELIANCE.NS" in s and "1,283.70 INR" in s and "-0.08%" in s
+
+
+def test_news_and_scores(monkeypatch):
+    rss = ("<rss><channel><item><title>Budget passes - The Daily Example</title><link>https://example.test/a</link>"
+           "<pubDate>Mon, 14 Dec 2026 10:00:00 GMT</pubDate><source>The Daily Example</source></item></channel></rss>")
+    monkeypatch.setattr(ev, "_get_text", lambda url, params=None, ttl=300.0: rss)
+    n = ev._everyday(action="news", topic="budget", country="IN")
+    assert "- Budget passes (The Daily Example" in n and "https://example.test/a" in n
+    board = {"events": [{"name": "Toronto Raptors at Charlotte Hornets", "status": {"type": {"shortDetail": "Final"}},
+             "competitions": [{"competitors": [{"homeAway": "home", "score": "101", "team": {"displayName": "Charlotte Hornets"}},
+                                               {"homeAway": "away", "score": "99", "team": {"displayName": "Toronto Raptors"}}]}]}]}
+    monkeypatch.setattr(ev, "_get", lambda url, params=None, ttl=600.0: board)
+    assert "Toronto Raptors 99 at Charlotte Hornets 101 (Final)" in ev._everyday(action="scores", league="NBA")
+    assert "No nba games" in ev._everyday(action="scores", league="nba", team="lakers")
+    assert ev._everyday(action="scores", league="kabaddi").startswith("error:")
+
+
+def test_random():
+    assert ev._everyday(action="random", kind="coin") in ("heads", "tails")
+    assert 1 <= int(ev._everyday(action="random", kind="dice")) <= 6
+    assert 5 <= int(ev._everyday(action="random", low=5, high=7)) <= 7
+    assert ev._everyday(action="random", kind="pick", choices=["a", "b"]) in ("a", "b")
+    assert len(ev._everyday(action="random", kind="password")) == 16
+    assert ev._everyday(action="random", kind="pick").startswith("error:")
