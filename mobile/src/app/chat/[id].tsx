@@ -43,13 +43,17 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   const box = useRef<any>(null);
   const hold = useCallback((e: GestureResponderEvent) => onMenu(item, e, box.current), [onMenu, item]);
   const sources = useMemo(() => (item.who === 'aanya' ? sourcesIn(item.text) : []), [item.who, item.text]);
+  // One picture is shown large. Several sit side by side as a small grid, so a
+  // message with three photos does not fill the whole screen.
+  const count = (item.images || []).length;
+  const tile = count <= 1 ? 220 : count === 2 ? 130 : 84;
   const images = (item.images || []).map((id) => (
-    <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} recyclingKey={id} style={{ width: 220, height: 220, borderRadius: radius.md, backgroundColor: t.sunken }} />
+    <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} recyclingKey={id} style={{ width: tile, height: tile, borderRadius: count > 1 ? 14 : radius.md, backgroundColor: t.sunken }} />
   ));
   if (item.who === 'you') {
     return (
       <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
-        {images}
+        {count ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end' }}>{images}</View> : null}
         {(item.files || []).map((name, i) => (
           <View key={`${name}${i}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: t.bubble, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, maxWidth: 260 }}>
             <Icon name="file" color={t.ink2} size={18} weight={1.8} />
@@ -71,7 +75,7 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
       <View ref={box} collapsable={false} accessibilityHint="Hold for copy and quote">
         <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} onHold={hold} />
       </View>
-      {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
+      {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{images}</View> : null}
       {(item.connect || []).map((req) => (
         <ConnectCard key={`${req.slug}|${req.account || ''}`} req={req} onConnected={onConnected} />
       ))}
