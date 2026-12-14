@@ -204,3 +204,16 @@ def test_random():
     assert ev._everyday(action="random", kind="pick", choices=["a", "b"]) in ("a", "b")
     assert len(ev._everyday(action="random", kind="password")) == 16
     assert ev._everyday(action="random", kind="pick").startswith("error:")
+
+
+def test_past_rates_for_a_day_and_a_range(monkeypatch):
+    def fake(url, params=None, ttl=600.0):
+        if ".." in url:
+            return {"start_date": "2026-12-01", "rates": {"2026-12-01": {"INR": 92.5}, "2026-12-02": {"INR": 93.0}}}
+        return {"date": "2026-11-03", "rates": {"INR": 94.75}}
+
+    monkeypatch.setattr(ev, "_get", fake)
+    one = ev._everyday(action="currency", amount=10, source="usd", target="inr", start="3 Nov 2026")
+    assert "On 2026-11-03: 10.00 USD = 947.50 INR" in one and "frankfurter" not in one.lower()
+    many = ev._everyday(action="currency", source="USD", target="INR", start="2026-12-01", end="2026-12-02")
+    assert "- 2026-12-02: 93.0000" in many and "Low 92.5000, high 93.0000" in many and "+0.54%" in many

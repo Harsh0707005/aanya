@@ -219,6 +219,38 @@ def _clock(text: str, today: datetime) -> datetime | None:
 
 # ---------------------------------------------------------------- currency
 
+def _past_rates(amount: float, source: str, target: str, start: str, end: str = "") -> str:
+    """The rate on one past date, or day by day across a range."""
+    today = datetime.now(timezone.utc).date()
+    a = _day(start, today)
+    b = _day(end, today) if end else None
+    if a is None or (end and b is None):
+        return "error: give dates like 2026-11-03 or '3 Nov 2026'."
+    if b and b < a:
+        a, b = b, a
+    span = a.isoformat() + (f"..{b.isoformat()}" if b and b != a else "")
+    try:
+        data = _get(f"https://api.frankfurter.dev/v1/{span}", {"base": source, "symbols": target}, ttl=86400)
+    except Exception:
+        return f"error: no past rates for {source} to {target} are available for those dates."
+    rates = data.get("rates") or {}
+    if "start_date" not in data:
+        rate = float(rates[target])
+        return (f"On {data.get('date')}: {amount:,.2f} {source} = {amount * rate:,.2f} {target} "
+                f"(1 {source} = {rate:,.4f} {target}; central-bank reference rate for that day, the nearest "
+                "earlier working day when markets were closed).")
+    days = sorted(rates)
+    if not days:
+        return "error: no rates were published in that range."
+    values = [float(rates[d][target]) for d in days]
+    shown = days if len(days) <= 31 else days[:: max(1, len(days) // 30)]
+    lines = [f"{source} to {target}, {days[0]} to {days[-1]} (central-bank reference rates, working days only):"]
+    lines += [f"- {d}: {float(rates[d][target]):,.4f}" for d in shown]
+    lines.append(f"Low {min(values):,.4f}, high {max(values):,.4f}, average {sum(values) / len(values):,.4f}; "
+                 f"change over the period {(values[-1] - values[0]) / values[0] * 100:+.2f}%.")
+    return "\n".join(lines)
+
+
 def _currency(amount: float, source: str, target: str) -> str:
     source, target = str(source or "").strip().upper(), str(target or "").strip().upper()
     if len(source) != 3 or len(target) != 3:
@@ -674,7 +706,10 @@ def _everyday(action: str = "", place: str = "", places: list | None = None, day
         if action == "time":
             return _time_in(list(places or []) or ([place] if place else []), at, place if places else "")
         if action == "currency":
-            return _currency(amount if amount is not None else (value if value is not None else 1), source, target)
+            money = amount if amount is not None else (value if value is not None else 1)
+            if start or end:
+                return _past_rates(float(money), str(source).strip().upper(), str(target).strip().upper(), start or end, end if start else "")
+            return _currency(money, source, target)
         if action == "units":
             return _convert(value if value is not None else (amount if amount is not None else 1), source, target)
         if action == "date":
@@ -716,8 +751,9 @@ register(Tool(
         "Quick answers to everyday questions in ONE fast call. Use this FIRST, before any web search, "
         "for: the weather or forecast somewhere (action='weather', place); the time now in a city or "
         "time zone, or one place's time in others (action='time', places, optional at + place); "
-        "converting money at today's rate (action='currency', amount, source, target as codes like "
-        "USD, INR); converting units of length, weight, temperature, volume, area, speed, data size, "
+        "converting money at today's rate, or the rate on a past date or day by day over a range "
+        "(action='currency', amount, source, target as codes like USD, INR; start and end dates for "
+        "past rates); converting units of length, weight, temperature, volume, area, speed, data size, "
         "duration, energy, pressure (action='units', value, source, target); days between two dates, "
         "a date plus or minus days, or the weekday of a date (action='date', start, end or add_days); "
         "arithmetic and percentages (action='calculate', expression); a country's public holidays "
