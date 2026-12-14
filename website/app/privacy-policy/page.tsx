@@ -8,7 +8,7 @@ export const metadata: Metadata = {
   alternates: { canonical: "/privacy-policy/" },
 };
 
-const UPDATED = "22 November 2026";
+const UPDATED = "15 December 2026";
 const CONTACT = "hello@doitaanya.com";
 
 export default function PrivacyPolicyPage() {
@@ -34,8 +34,8 @@ export default function PrivacyPolicyPage() {
             can see it or remove it.
           </p>
           <p>
-            This policy covers the aanya desktop app, the website at doitaanya.com, and the aanya
-            service at api.doitaanya.com. Questions go to{" "}
+            This policy covers the aanya desktop app, the aanya phone app, the website at
+            doitaanya.com, and the aanya service at api.doitaanya.com. Questions go to{" "}
             <a href={`mailto:${CONTACT}`}>{CONTACT}</a>.
           </p>
 
@@ -194,7 +194,8 @@ export default function PrivacyPolicyPage() {
             <li>
               <strong>Everything:</strong> email <a href={`mailto:${CONTACT}`}>{CONTACT}</a>{" "}
               from your account&apos;s address to get a copy of your data or to delete your
-              account and all of it. We act on these requests within 30 days.
+              account and all of it. We act on these requests within 30 days. The steps are on
+              the <a href="/delete-account/">delete your account</a> page.
             </li>
           </ul>
 
