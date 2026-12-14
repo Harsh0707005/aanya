@@ -74,6 +74,7 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
           {
+            echo ""
             echo "AANYA_STORE_FILE=release.keystore"
             echo "AANYA_STORE_PASSWORD=$KEYSTORE_PASSWORD"
             echo "AANYA_KEY_ALIAS=$KEY_ALIAS"
@@ -86,10 +87,10 @@ jobs:
           s = open(p).read()
           s = s.replace("signingConfigs {", """signingConfigs {
                   release {
-                      storeFile file(AANYA_STORE_FILE)
-                      storePassword AANYA_STORE_PASSWORD
-                      keyAlias AANYA_KEY_ALIAS
-                      keyPassword AANYA_KEY_PASSWORD
+                      storeFile file(project.property('AANYA_STORE_FILE'))
+                      storePassword project.property('AANYA_STORE_PASSWORD')
+                      keyAlias project.property('AANYA_KEY_ALIAS')
+                      keyPassword project.property('AANYA_KEY_PASSWORD')
                   }""", 1)
           head, sep, tail = s.partition("buildTypes {")
           tail = re.sub(r"(release\s*\{[^}]*?)signingConfig signingConfigs\.debug", r"\1signingConfig signingConfigs.release", tail, count=1, flags=re.S)
