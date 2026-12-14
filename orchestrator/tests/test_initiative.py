@@ -346,3 +346,16 @@ def test_a_look_only_run_can_read_but_never_change(monkeypatch):
     finally:
         confirmations.reset_read_only(token)
     assert not confirmations._read_only.get()
+
+
+def test_daytime_is_the_persons_own_not_the_servers(person, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    initiative.note_timezone("Not/AZone")
+    assert initiative.get_state()["tz"] is None
+    initiative.note_timezone("Asia/Tokyo")
+    assert initiative.get_state()["tz"] == "Asia/Tokyo"
+    assert initiative._local_now().utcoffset() == datetime.now(ZoneInfo("Asia/Tokyo")).utcoffset()
+    initiative.note_timezone("America/Los_Angeles")   # they travelled
+    assert initiative._local_now().utcoffset() == datetime.now(ZoneInfo("America/Los_Angeles")).utcoffset()

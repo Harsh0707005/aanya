@@ -1026,6 +1026,7 @@ function registerIpc() {
     streams.set(requestId, ac);
 
     const body = { text, conversation_id: conversationId };
+    try { body.tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) { /* optional */ }
     if (attachments) body.attachments = attachments;
     if (Number.isFinite(Number(editOf)) && Number(editOf) > 0) body.edit_of = Number(editOf);
 

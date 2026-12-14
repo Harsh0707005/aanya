@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS initiative_state (
     next_think_at TIMESTAMPTZ,
     conversation_id TEXT
 );
+ALTER TABLE initiative_state ADD COLUMN IF NOT EXISTS tz TEXT;
 """
 _schema_ready = False
 _schema_lock = threading.Lock()
@@ -303,18 +304,18 @@ def _nudge(cur, interest_id: int | None, delta: float) -> None:
 def get_state() -> dict:
     conn = _connect()
     blank = {"enabled": True, "seen_exchange_id": 0, "last_think_at": None, "next_think_at": None,
-             "conversation_id": None}
+             "conversation_id": None, "tz": None}
     if conn is None:
         return blank
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT enabled, seen_exchange_id, last_think_at, next_think_at, conversation_id "
+            cur.execute("SELECT enabled, seen_exchange_id, last_think_at, next_think_at, conversation_id, tz "
                         "FROM initiative_state WHERE user_key = %s", (_key(),))
             r = cur.fetchone()
         if not r:
             return blank
         return {"enabled": bool(r[0]), "seen_exchange_id": int(r[1] or 0), "last_think_at": r[2],
-                "next_think_at": r[3], "conversation_id": r[4]}
+                "next_think_at": r[3], "conversation_id": r[4], "tz": r[5]}
     except Exception:  # noqa: BLE001
         return blank
     finally:
@@ -322,7 +323,7 @@ def get_state() -> dict:
 
 
 def _set_state(**fields) -> None:
-    allowed = {"enabled", "seen_exchange_id", "last_think_at", "next_think_at", "conversation_id"}
+    allowed = {"enabled", "seen_exchange_id", "last_think_at", "next_think_at", "conversation_id", "tz"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
         return
@@ -560,9 +561,56 @@ def _ask_json(system: str, content: str, role: str = "judgment") -> dict | None:
     return None
 
 
+_tz_seen: dict[str, str] = {}
+
+
+def note_timezone(tz: str | None) -> None:
+    """Remember the time zone the person's own device reports (sent with each
+    message), so "daytime" means THEIR day, not the server's. Written only
+    when it changes."""
+    tz = str(tz or "").strip()
+    if not tz or len(tz) > 64:
+        return
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo(tz)
+        key = _key()
+    except Exception:  # noqa: BLE001
+        return
+    if _tz_seen.get(key) == tz:
+        return
+    _tz_seen[key] = tz
+    _set_state(tz=tz)
+
+
+def _local_now() -> datetime:
+    """Now in the person's own time zone: the one in their profile, else the
+    one their device last reported, else the server's."""
+    from zoneinfo import ZoneInfo
+
+    names = []
+    uid = user_scope.current_user_id()
+    if uid is not None and not user_scope.is_owner_identity(uid):
+        try:
+            from . import auth_store
+
+            names.append((auth_store.get_profile(uid) or {}).get("timezone"))
+        except Exception:  # noqa: BLE001
+            pass
+    names.append(get_state().get("tz"))
+    for name in names:
+        if name:
+            try:
+                return datetime.now(ZoneInfo(name))
+            except Exception:  # noqa: BLE001
+                continue
+    return datetime.now().astimezone()
+
+
 def _person_facts() -> tuple[str, datetime]:
     """(a line about who and where they are, their local time now)."""
-    line, local = "", datetime.now().astimezone()
+    line, local = "", _local_now()
     uid = user_scope.current_user_id()
     if uid is not None and not user_scope.is_owner_identity(uid):
         try:
@@ -572,10 +620,6 @@ def _person_facts() -> tuple[str, datetime]:
             name = p.get("display_name") or ""
             place = ", ".join(x for x in (p.get("city"), p.get("country")) if x)
             line = "; ".join(x for x in (f"name: {name}" if name else "", f"lives in {place}" if place else "") if x)
-            if p.get("timezone"):
-                from zoneinfo import ZoneInfo
-
-                local = datetime.now(ZoneInfo(p["timezone"]))
         except Exception:  # noqa: BLE001
             pass
     if not line:

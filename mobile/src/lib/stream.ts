@@ -23,7 +23,7 @@ export async function askStream(
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...authHeaders() },
       // Tells her the reply will be read on a phone, so it comes back short enough to skim.
-      body: JSON.stringify({ ...body, client: 'phone' }),
+      body: JSON.stringify({ ...body, client: 'phone', tz: Intl.DateTimeFormat().resolvedOptions().timeZone }),
       signal,
     });
   } catch {

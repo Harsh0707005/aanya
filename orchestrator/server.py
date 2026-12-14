@@ -527,6 +527,17 @@ class AttachmentMeta(BaseModel):
     path: str = ""
 
 
+def _note_timezone(tz) -> None:
+    if not tz:
+        return
+    try:
+        from . import initiative
+
+        initiative.note_timezone(tz)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class AskRequest(BaseModel):
     text: str = Field(default="", description="What to ask aanya.")
     # The desktop app sets this for spoken turns so the brain loads the voice
@@ -541,6 +552,7 @@ class AskRequest(BaseModel):
     # What kind of screen is asking. The phone app sends "phone", which asks
     # for a reply short enough to skim (client_surface.py). Omitted = unchanged.
     client: str | None = None
+    tz: str | None = None  # the device's IANA time zone
     # Set when this text replaces an earlier message of the conversation (the
     # id of that message's exchange): a new version starts from the turn
     # before it. Omitted = a normal new message.
@@ -1095,6 +1107,7 @@ def ask(payload: AskRequest) -> AskResponse:
             if answer is None:
                 from . import client_surface
                 surface_token = client_surface.set_current(payload.client)
+                _note_timezone(payload.tz)
                 try:
                     answer = core_run(
                         query,
@@ -1483,6 +1496,7 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                             inbox_token = turn_inbox.open(payload.conversation_id, caller_user_id)
                             from . import client_surface
                             surface_token = client_surface.set_current(payload.client)
+                            _note_timezone(payload.tz)
                             try:
                                 result["answer"] = core_run(
                                     query,
