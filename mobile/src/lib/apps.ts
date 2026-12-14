@@ -38,6 +38,18 @@ export function parseConnectLine(text: string): ConnectRequest | null {
   return { slug: m[1].toLowerCase(), name: parts[0] || m[1], account: parts.slice(1).join(' · ') || null };
 }
 
+export type AppUse = { slug: string; name: string; action: string };
+
+// "using app gmail: Gmail · Fetch emails · Work" — the line her work emits
+// each time she reads from or acts in a connected app. The chat shows it as
+// the app's logo beside what she is doing there.
+export function parseUseLine(text: string): AppUse | null {
+  const m = /using app ([a-z0-9_-]+):\s*(.+?)\s*$/i.exec(String(text || '').replace(/\x1b\[[0-9;]*m/g, ''));
+  if (!m) return null;
+  const parts = m[2].split(/\s+·\s+/).map((p) => p.trim());
+  return { slug: m[1].toLowerCase(), name: parts[0] || m[1], action: parts[1] || '' };
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Connects an app without leaving aanya. The sign-in page belongs to the app

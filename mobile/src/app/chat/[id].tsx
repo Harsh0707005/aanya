@@ -8,7 +8,7 @@ import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-rea
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
 import { Icon } from '@/components/Icon';
-import { ConnectCard } from '@/components/ConnectCard';
+import { AppLogo, ConnectCard } from '@/components/ConnectCard';
 import { SourcesPill } from '@/components/Sources';
 import { KeyboardLift, useKeyboardOpen } from '@/components/KeyboardLift';
 import { Markdown } from '@/components/Markdown';
@@ -19,7 +19,7 @@ import { Spark } from '@/components/Spark';
 import { T } from '@/components/ui';
 import { API_URL, api, authHeaders, plainError, type Upload } from '@/lib/api';
 import { fetchPage, imageIds, PAGE, seen, stillRunning, toMsgs, type Msg } from '@/lib/chatData';
-import { parseConnectLine, type ConnectRequest } from '@/lib/apps';
+import { parseConnectLine, parseUseLine, type AppUse, type ConnectRequest } from '@/lib/apps';
 import { splitSources } from '@/lib/sources';
 import { askStream } from '@/lib/stream';
 import { radius, space, useTheme } from '@/theme';
@@ -102,6 +102,14 @@ export default function Chat() {
   const [busy, setBusy] = useState(false);
   const [background, setBackground] = useState(0);
   const [seconds, setSeconds] = useState(0);
+  // The connected app she is in right now, shown with its logo while she works.
+  const [using, setUsing] = useState<AppUse | null>(null);
+  // She moves on to other steps without saying so; drop the app after a while.
+  useEffect(() => {
+    if (!using) return;
+    const timer = setTimeout(() => setUsing(null), 12000);
+    return () => clearTimeout(timer);
+  }, [using]);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [context, setContext] = useState<{ kind: 'quote' | 'edit'; text: string; sid?: number } | null>(null);
   const contextRef = useRef(context);
@@ -272,6 +280,8 @@ export default function Chat() {
           { text, conversation_id: id!, attachments: files, ...(editOf !== undefined ? { edit_of: editOf } : {}) },
           (e) => {
             if (e.type === 'activity') {
+              const use = parseUseLine(String((e as any).text || ''));
+              if (use) setUsing((u) => (u && u.slug === use.slug && u.action === use.action ? u : use));
               const req = parseConnectLine(String((e as any).text || ''));
               if (req && !wants.some((w) => w.slug === req.slug && (w.account || '') === (req.account || ''))) {
                 wants.push(req);
@@ -280,6 +290,7 @@ export default function Chat() {
             } else if (e.type === 'reply_start') {
               partial = '';
             } else if (e.type === 'reply_delta') {
+              if (!partial) setUsing(null);
               partial += e.text || '';
               if (!frame) frame = requestAnimationFrame(() => { frame = null; paint(); });
             } else if (e.type === 'answer') {
@@ -321,6 +332,7 @@ export default function Chat() {
       } finally {
         setBusy(false);
         setBackground(0);
+        setUsing(null);
         // Work from this or an earlier message may still be going after the
         // reply ends; if so the chat keeps waiting for it.
         if (id) stillRunning(id).then((on) => setRemote(on === true));
@@ -378,9 +390,20 @@ export default function Chat() {
             {waiting ? (
               <Animated.View entering={FadeIn.duration(200)} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 }} accessibilityLiveRegion="polite">
                 <Spark size={26} live />
-                <T v="callout" tone="ink3">
-                  {waitingLine(seconds, !busy && (background > 0 || remote))}
-                </T>
+                {using ? (
+                  // Keyed by app and action so each new step fades in over the last.
+                  <Animated.View key={using.slug + using.action} entering={FadeIn.duration(220)} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 }}>
+                    <AppLogo slug={using.slug} size={26} />
+                    <T v="callout" tone="ink3" numberOfLines={1} style={{ flexShrink: 1 }}>
+                      Using <T v="callout" style={{ fontWeight: '600' }}>{using.name}</T>
+                      {using.action ? ` · ${using.action}` : ''}
+                    </T>
+                  </Animated.View>
+                ) : (
+                  <T v="callout" tone="ink3">
+                    {waitingLine(seconds, !busy && (background > 0 || remote))}
+                  </T>
+                )}
               </Animated.View>
             ) : null}
           </View>
