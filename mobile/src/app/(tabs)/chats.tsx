@@ -1,6 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { Alert, FlatList, RefreshControl, View } from 'react-native';
 import { Icon } from '@/components/Icon';
 import { RowsSkeleton } from '@/components/Skeleton';
@@ -70,11 +70,14 @@ export default function Chats() {
     ]);
   }
 
+  // Her own chat stays at the top; everything else is newest first below it.
+  const shown = useMemo(() => [...items.filter((c) => c.source === 'initiative'), ...items.filter((c) => c.source !== 'initiative')], [items]);
+
   return (
     <FlatList
       style={{ flex: 1, backgroundColor: t.bg }}
       contentInsetAdjustmentBehavior="automatic"
-      data={items}
+      data={shown}
       keyExtractor={(c) => c.id}
       onEndReached={() => more && load(items.length)}
       onEndReachedThreshold={0.4}

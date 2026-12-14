@@ -917,6 +917,13 @@ def dispatch(
     )
     task.user_id = caller_user_id
     try:
+        # A task started from the phone reports in a form that can be skimmed.
+        from .. import client_surface
+
+        task.client_surface = client_surface.current()
+    except Exception:
+        task.client_surface = None
+    try:
         from .. import origin_device
 
         task.origin_device = origin_device.current()
@@ -1128,6 +1135,9 @@ def _run_task_body(
             drain=lambda: _registry.drain_thoughts(task.id),
         ))
         try:
+            from .. import client_surface as _client_surface
+
+            _client_surface.set_current(getattr(task, "client_surface", None))
             result = core_run(
                 brief,
                 **run_kwargs,

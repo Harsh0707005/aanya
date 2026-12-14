@@ -6,13 +6,13 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useEffect, useRef, useState } from 'react';
-import { Modal, StyleSheet, TextInput, View, type GestureResponderEvent } from 'react-native';
+import { Modal, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { plainError, uploadFile, type Upload } from '@/lib/api';
 import { EASE_OUT, radius, space, useTheme } from '@/theme';
 import { Icon } from './Icon';
-import { MessageMenu, type MenuAction, type MenuAt } from './MessageMenu';
+import { liveSpeechAvailable, startLiveSpeech, type LiveSpeech } from '@/lib/speech';
 import { Press, T } from './ui';
 
 type Picked = { uri: string; name: string; type: string; size?: number; upload?: Upload; failed?: boolean };
@@ -43,7 +43,11 @@ export function Composer({
   const [listening, setListening] = useState(false);
   const [hearing, setHearing] = useState(false);
   const [note, setNote] = useState('');
-  const [menu, setMenu] = useState<{ at: MenuAt; actions: MenuAction[] } | null>(null);
+  const [menu, setMenu] = useState(false);
+  // The box grows with what is typed, up to eight lines, then scrolls inside.
+  const [boxHeight, setBoxHeight] = useState(MIN_HEIGHT);
+  const live = useRef<LiveSpeech | null>(null);
+  const spokenOver = useRef('');
   const [viewing, setViewing] = useState<Picked | null>(null);
   const insets = useSafeAreaInsets();
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
@@ -56,6 +60,8 @@ export function Composer({
     const timer = setTimeout(() => input.current?.focus(), 60);
     return () => clearTimeout(timer);
   }, [context]);
+
+  useEffect(() => () => live.current?.cancel(), []);
 
   const uploading = files.some((f) => !f.upload && !f.failed);
   const ready = (text.trim().length > 0 || files.some((f) => f.upload)) && !uploading && !busy;
@@ -84,34 +90,62 @@ export function Composer({
     if (!res.canceled) add(res.assets.map((a) => ({ uri: a.uri, name: a.name || 'file', type: a.mimeType || 'application/octet-stream', size: a.size })));
   }
 
-  // A photo copied in another app. iOS shows its own "pasted from" notice.
-  async function pastePhoto() {
+  // Whatever was copied in another app: a photo becomes an attachment, words
+  // go into the box. iOS shows its own "pasted from" notice.
+  async function paste() {
     try {
-      const img = await Clipboard.getImageAsync({ format: 'jpeg', jpegQuality: 0.9 });
-      const data = img?.data?.replace(/^data:image\/\w+;base64,/, '');
-      if (!data) return setNote('There is no photo on the clipboard.');
-      const file = new File(Paths.cache, `pasted-${Date.now()}.jpg`);
-      file.write(data, { encoding: 'base64' });
-      add([{ uri: file.uri, name: file.name, type: 'image/jpeg', size: file.size ?? undefined }]);
+      if (await Clipboard.hasImageAsync()) {
+        const img = await Clipboard.getImageAsync({ format: 'jpeg', jpegQuality: 0.9 });
+        const data = img?.data?.replace(/^data:image\/\w+;base64,/, '');
+        if (data) {
+          const file = new File(Paths.cache, `pasted-${Date.now()}.jpg`);
+          file.write(data, { encoding: 'base64' });
+          add([{ uri: file.uri, name: file.name, type: 'image/jpeg', size: file.size ?? undefined }]);
+          return;
+        }
+      }
+      const words = (await Clipboard.getStringAsync()).trim();
+      if (words) return setText((v) => (v ? `${v}${v.endsWith(' ') || v.endsWith('\n') ? '' : ' '}${words}` : words));
+      setNote('Nothing to paste. A copied file has to be added with Files.');
     } catch {
       setNote("Couldn't read the clipboard.");
     }
   }
 
-  // The + button: photos, files, and the clipboard's photo when there is one.
-  async function openMenu(e: GestureResponderEvent) {
-    const at = { x: e.nativeEvent.pageX, y: e.nativeEvent.pageY, mine: false };
-    const actions: MenuAction[] = [
-      { label: 'Photos', icon: 'photo', onPress: pickPhotos },
-      { label: 'Files', icon: 'file', onPress: pickFiles },
-    ];
-    const copied = await Clipboard.hasImageAsync().catch(() => false);
-    if (copied) actions.push({ label: 'Paste photo', icon: 'paste', onPress: pastePhoto });
-    setMenu({ at, actions });
-  }
+  // The + menu sits above the box with the keyboard left as it is. A choice
+  // closes the menu first, so the picker is not opened from under it.
+  const choose = (run: () => void) => () => {
+    setMenu(false);
+    setNote('');
+    setTimeout(run, 60);
+  };
 
   async function mic() {
     setNote('');
+    setMenu(false);
+    // The phone's own recogniser writes the words into the box as they are said.
+    if (live.current) {
+      live.current.stop();
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      return;
+    }
+    if (!listening && liveSpeechAvailable()) {
+      spokenOver.current = text.trim();
+      const session = await startLiveSpeech({
+        onText: (heard) => setText(spokenOver.current ? `${spokenOver.current} ${heard}` : heard),
+        onEnd: () => {
+          live.current = null;
+          setListening(false);
+        },
+        onError: setNote,
+      });
+      if (session) {
+        live.current = session;
+        setListening(true);
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      }
+      return;
+    }
     if (listening) {
       setListening(false);
       setHearing(true);
@@ -155,6 +189,7 @@ export function Composer({
 
   function send() {
     if (!ready) return;
+    live.current?.cancel();
     onSend(text.trim(), files.filter((f) => f.upload).map((f) => f.upload!) as Upload[]);
     setText('');
     setFiles([]);
@@ -207,33 +242,38 @@ export function Composer({
           </View>
         ) : null}
         <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 2 }}>
-          <Press dim onPress={openMenu} accessibilityLabel="Add a photo or file" style={styles.side}>
-            <Icon name="plus" color={t.ink2} />
+          <Press dim onPress={() => setMenu((m) => !m)} accessibilityLabel="Add a photo or file" accessibilityState={{ expanded: menu }} style={styles.side}>
+            <Animated.View style={{ transform: [{ rotate: menu ? '45deg' : '0deg' }], transitionProperty: ['transform'], transitionDuration: 160, transitionTimingFunction: EASE_OUT } as any}>
+              <Icon name="plus" color={menu ? t.ink : t.ink2} />
+            </Animated.View>
           </Press>
           <TextInput
             ref={input}
-            value={listening ? '' : text}
+            value={text}
             onChangeText={setText}
+            onFocus={() => setMenu(false)}
             editable={!listening && !hearing}
-            placeholder={listening ? 'Listening… tap the mic when you are done' : hearing ? 'Writing down what you said…' : placeholder}
+            placeholder={listening ? 'Listening…' : hearing ? 'Writing it down…' : placeholder}
             placeholderTextColor={listening ? t.ember : t.ink3}
             multiline
-            rows={1}
+            scrollEnabled={boxHeight >= MAX_HEIGHT}
+            onContentSizeChange={(e) => setBoxHeight(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(e.nativeEvent.contentSize.height) + PAD * 2)))}
             autoFocus={autoFocus}
-            style={{ flex: 1, maxHeight: 132, minHeight: 40, paddingTop: 9, paddingBottom: 9, paddingHorizontal: 6, fontSize: 17, lineHeight: 22, letterSpacing: -0.2, color: t.ink }}
+            textAlignVertical="top"
+            style={{ flex: 1, height: boxHeight, paddingTop: PAD, paddingBottom: PAD, paddingHorizontal: 6, fontSize: 17, lineHeight: LINE, letterSpacing: -0.2, color: t.ink }}
           />
-          {ready ? null : (
+          {ready && !listening ? null : (
             <Press dim onPress={mic} disabled={hearing} accessibilityLabel={listening ? 'Stop listening' : 'Speak a message'} style={styles.side}>
               <Icon name={listening ? 'stop' : 'mic'} color={listening ? t.ember : t.ink2} />
             </Press>
           )}
           <Animated.View
-            pointerEvents={ready ? 'auto' : 'none'}
+            pointerEvents={ready && !listening ? 'auto' : 'none'}
             style={
               {
-                width: ready ? 40 : 0,
-                opacity: ready ? 1 : 0,
-                transform: [{ scale: ready ? 1 : 0.9 }],
+                width: ready && !listening ? 40 : 0,
+                opacity: ready && !listening ? 1 : 0,
+                transform: [{ scale: ready && !listening ? 1 : 0.9 }],
                 transitionProperty: ['opacity', 'transform'],
                 transitionDuration: 160,
                 transitionTimingFunction: EASE_OUT,
@@ -245,7 +285,45 @@ export function Composer({
           </Animated.View>
         </View>
       </View>
-      <MessageMenu at={menu?.at ?? null} actions={menu?.actions ?? []} onClose={() => setMenu(null)} />
+      {menu ? (
+        <Animated.View
+          accessibilityViewIsModal
+          style={
+            {
+              position: 'absolute',
+              left: space.md,
+              bottom: '100%',
+              minWidth: 210,
+              paddingVertical: 6,
+              borderRadius: 20,
+              backgroundColor: t.surface,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: t.line,
+              shadowColor: '#000',
+              shadowOpacity: 0.14,
+              shadowRadius: 18,
+              shadowOffset: { width: 0, height: 8 },
+              elevation: 8,
+              transformOrigin: 'left bottom',
+              animationName: { from: { opacity: 0, transform: [{ scale: 0.95 }] }, to: { opacity: 1, transform: [{ scale: 1 }] } },
+              animationDuration: 160,
+              animationTimingFunction: EASE_OUT,
+            } as any
+          }>
+          {(
+            [
+              ['Photos', 'photo', pickPhotos],
+              ['Files', 'file', pickFiles],
+              ['Paste', 'paste', paste],
+            ] as const
+          ).map(([label, icon, run]) => (
+            <Press key={label} dim haptic="select" onPress={choose(run)} accessibilityRole="menuitem" style={{ height: 48, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+              <Icon name={icon} color={t.ink} size={22} weight={1.8} />
+              <T style={{ fontWeight: '500' }}>{label}</T>
+            </Press>
+          ))}
+        </Animated.View>
+      ) : null}
       {/* Tap an attachment to see it properly before sending, and to take it off. */}
       <Modal visible={!!viewing} transparent animationType="fade" onRequestClose={() => setViewing(null)} statusBarTranslucent>
         <View style={{ flex: 1, backgroundColor: 'rgba(8,9,12,0.94)', paddingTop: insets.top + 8, paddingBottom: insets.bottom + 16 }}>
@@ -278,5 +356,10 @@ export function Composer({
     </View>
   );
 }
+
+const LINE = 22;
+const PAD = 9;
+const MIN_HEIGHT = LINE + PAD * 2;
+const MAX_HEIGHT = LINE * 8 + PAD * 2;
 
 const styles = StyleSheet.create({ side: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' } });

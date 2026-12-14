@@ -537,6 +537,9 @@ class AskRequest(BaseModel):
     # that never send it (WhatsApp, curl) behave
     # exactly as before — core.run's own conversation_id default is None.
     conversation_id: str | None = None
+    # What kind of screen is asking. The phone app sends "phone", which asks
+    # for a reply short enough to skim (client_surface.py). Omitted = unchanged.
+    client: str | None = None
     # Set when this text replaces an earlier message of the conversation (the
     # id of that message's exchange): a new version starts from the turn
     # before it. Omitted = a normal new message.
@@ -1087,14 +1090,19 @@ def ask(payload: AskRequest) -> AskResponse:
         try:
             answer = getattr(screen_outcome, "answer", None)
             if answer is None:
-                answer = core_run(
-                    query,
-                    manager=True,
-                    voice=payload.voice,
-                    source="api",
-                    exclude_tools=headless_excluded_tools() | (getattr(screen_outcome, "exclude_tools", None) or set()),
-                    conversation_id=payload.conversation_id,
-                )
+                from . import client_surface
+                surface_token = client_surface.set_current(payload.client)
+                try:
+                    answer = core_run(
+                        query,
+                        manager=True,
+                        voice=payload.voice,
+                        source="api",
+                        exclude_tools=headless_excluded_tools() | (getattr(screen_outcome, "exclude_tools", None) or set()),
+                        conversation_id=payload.conversation_id,
+                    )
+                finally:
+                    client_surface.reset(surface_token)
         except Exception as exc:
             # Log the exception type/message only — never the caller's token
             # (it isn't in scope here) or the full request body.
@@ -1470,6 +1478,8 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                             # Interjections: the user may add to this turn while it runs
                             # (POST /ask/inject); the loop reads them before each step.
                             inbox_token = turn_inbox.open(payload.conversation_id, caller_user_id)
+                            from . import client_surface
+                            surface_token = client_surface.set_current(payload.client)
                             try:
                                 result["answer"] = core_run(
                                     query,
@@ -1483,6 +1493,7 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                                     on_text=None if payload.voice else _on_text,
                                 )
                             finally:
+                                client_surface.reset(surface_token)
                                 result["unconsumed"] = turn_inbox.close(inbox_token)
                     except Exception as exc:
                         print(f"[server] /ask/stream failed: {exc}", file=sys.stderr, flush=True)

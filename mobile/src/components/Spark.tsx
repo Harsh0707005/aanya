@@ -17,7 +17,8 @@ const THREADS = [
 const reach = { from: { opacity: 0.18 }, to: { opacity: 1 } };
 const glow = { from: { opacity: 0.5 }, to: { opacity: 1 } };
 
-export function Spark({ size = 22, live = false, color }: { size?: number; live?: boolean; color?: string }) {
+// `once` is the launch: the threads reach out one after another, a single time, and stay.
+export function Spark({ size = 22, live = false, once = false, color }: { size?: number; live?: boolean; once?: boolean; color?: string }) {
   const t = useTheme();
   const reduced = useReducedMotion();
   const weight = size < 18 ? 2.6 : size < 30 ? 2 : 1.7;
@@ -28,11 +29,13 @@ export function Spark({ size = 22, live = false, color }: { size?: number; live?
   );
   const loop = (delay: number, frames: object) =>
     ({ animationName: frames, animationDuration: 900, animationDelay: delay, animationIterationCount: 'infinite', animationDirection: 'alternate', animationTimingFunction: 'ease-in-out' }) as any;
+  const draw = (delay: number) =>
+    ({ animationName: { from: { opacity: 0, transform: [{ scale: 0.96 }] }, to: { opacity: 1, transform: [{ scale: 1 }] } }, animationDuration: 420, animationDelay: delay, animationIterationCount: 1, animationFillMode: 'both', animationTimingFunction: 'ease-out' }) as any;
   return (
     <Animated.View style={[{ width: size, height: size }, live && reduced ? loop(0, glow) : null]} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
       {THREADS.map((d, i) =>
-        live && !reduced ? (
-          <Animated.View key={d} style={[{ position: 'absolute', width: size, height: size }, loop(i * 150, reach)]}>
+        (live || once) && !reduced ? (
+          <Animated.View key={d} style={[{ position: 'absolute', width: size, height: size }, once ? draw(120 + i * 110) : loop(i * 150, reach)]}>
             {thread(d)}
           </Animated.View>
         ) : (

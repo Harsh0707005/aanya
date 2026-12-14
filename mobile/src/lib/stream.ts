@@ -22,7 +22,8 @@ export async function askStream(
     res = await streamFetch(API_URL + '/ask/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...authHeaders() },
-      body: JSON.stringify(body),
+      // Tells her the reply will be read on a phone, so it comes back short enough to skim.
+      body: JSON.stringify({ ...body, client: 'phone' }),
       signal,
     });
   } catch {

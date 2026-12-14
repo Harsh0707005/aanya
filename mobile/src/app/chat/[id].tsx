@@ -20,7 +20,7 @@ import { T } from '@/components/ui';
 import { API_URL, api, authHeaders, plainError, type Upload } from '@/lib/api';
 import { fetchPage, imageIds, PAGE, seen, stillRunning, toMsgs, type Msg } from '@/lib/chatData';
 import { parseConnectLine, type ConnectRequest } from '@/lib/apps';
-import { sourcesIn } from '@/lib/sources';
+import { splitSources } from '@/lib/sources';
 import { askStream } from '@/lib/stream';
 import { radius, space, useTheme } from '@/theme';
 
@@ -42,7 +42,7 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
   const box = useRef<any>(null);
   const hold = useCallback((e: GestureResponderEvent) => onMenu(item, e, box.current), [onMenu, item]);
-  const sources = useMemo(() => (item.who === 'aanya' ? sourcesIn(item.text) : []), [item.who, item.text]);
+  const { body, sources, tucked } = useMemo(() => (item.who === 'aanya' ? splitSources(item.text) : { body: item.text, sources: [], tucked: false }), [item.who, item.text]);
   // One picture is shown large. Several sit side by side as a small grid, so a
   // message with three photos does not fill the whole screen.
   const count = (item.images || []).length;
@@ -73,13 +73,13 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   return (
     <Animated.View entering={enter} style={{ gap: space.md }}>
       <View ref={box} collapsable={false} accessibilityHint="Hold for copy and quote">
-        <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} onHold={hold} />
+        <Markdown text={body} color={item.problem ? t.ink2 : undefined} onHold={hold} />
       </View>
       {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{images}</View> : null}
       {(item.connect || []).map((req) => (
         <ConnectCard key={`${req.slug}|${req.account || ''}`} req={req} onConnected={onConnected} />
       ))}
-      {sources.length >= 2 ? <SourcesPill sources={sources} /> : null}
+      {sources.length >= 2 || (tucked && sources.length) ? <SourcesPill sources={sources} /> : null}
     </Animated.View>
   );
 });

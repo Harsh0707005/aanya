@@ -3,10 +3,10 @@ import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import { useEffect, useState } from 'react';
-import { View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
-import { useReducedMotion } from 'react-native-reanimated';
+import Animated, { useReducedMotion } from 'react-native-reanimated';
 import { Spark } from '@/components/Spark';
 import { AuthProvider, useAuth } from '@/lib/auth';
 import { useTheme } from '@/theme';
@@ -38,13 +38,31 @@ function Gate() {
     if (user && onSignIn) router.replace('/');
   }, [ready, user, segments, router]);
 
-  if (!ready || !fonts) {
-    return (
-      <View style={{ flex: 1, backgroundColor: t.bg, alignItems: 'center', justifyContent: 'center' }}>
-        <Spark size={56} live />
-      </View>
-    );
-  }
+  // The launch: her mark draws itself once, holds for a beat, then fades into
+  // the app. It is seen once per launch, so it can afford to be a moment; it
+  // never waits on the network, only on its own short clock.
+  const [intro, setIntro] = useState(true);
+  const [cover, setCover] = useState(true);
+  useEffect(() => {
+    const timer = setTimeout(() => setIntro(false), reduced ? 450 : 1150);
+    return () => clearTimeout(timer);
+  }, [reduced]);
+  const appReady = ready && fonts;
+  const leaving = appReady && !intro;
+  useEffect(() => {
+    if (!leaving) return;
+    const timer = setTimeout(() => setCover(false), 320);
+    return () => clearTimeout(timer);
+  }, [leaving]);
+  const launch = cover ? (
+    <Animated.View
+      pointerEvents={leaving ? 'none' : 'auto'}
+      style={[StyleSheet.absoluteFill, { backgroundColor: t.bg, alignItems: 'center', justifyContent: 'center', opacity: leaving ? 0 : 1, transitionProperty: ['opacity'], transitionDuration: 280, transitionTimingFunction: 'ease-out' } as any]}>
+      <Spark size={64} once />
+    </Animated.View>
+  ) : null;
+
+  if (!appReady) return <View style={{ flex: 1, backgroundColor: t.bg }}>{launch}</View>;
   const sheet = { presentation: 'formSheet' as const, sheetGrabberVisible: true, sheetCornerRadius: 26, headerShown: false, contentStyle: { backgroundColor: t.bg } };
   return (
     <>
@@ -72,6 +90,7 @@ function Gate() {
         <Stack.Screen name="sources" options={{ ...sheet, sheetAllowedDetents: [0.5, 1] }} />
         <Stack.Screen name="app-detail" options={{ ...sheet, sheetAllowedDetents: [0.62, 1] }} />
       </Stack>
+      {launch}
     </>
   );
 }

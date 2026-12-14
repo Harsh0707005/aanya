@@ -1465,6 +1465,13 @@ def run(
     context_parts: list[str] = [datetime_block(), _effort.guidance(effort_level)]
     if _is_worker_source(source):
         context_parts.append(_WORKER_REPORT_NOTE)
+        try:
+            from . import client_surface as _worker_surface
+
+            if _worker_surface.worker_note():
+                context_parts.append(_worker_surface.worker_note().strip())
+        except Exception:
+            pass
     try:
         from . import user_workspace as _user_workspace
 
@@ -1548,6 +1555,13 @@ def run(
             "you learn something new and reusable about an app, save it with app_note:\n"
             + appmap_block
         )
+    if not _is_worker_source(source):
+        # A turn from the phone app asks for a reply that can be skimmed.
+        from . import client_surface as _client_surface
+
+        _surface_note = _client_surface.request_note()
+        if _surface_note:
+            context_parts.append(_surface_note)
     if extra_context:
         # Caller-supplied, per-request guidance (e.g. WhatsApp onboarding state).
         # Rides with the request so the cached system/tools prefix is untouched.

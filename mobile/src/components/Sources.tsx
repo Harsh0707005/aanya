@@ -24,7 +24,7 @@ export function SourcesPill({ sources }: { sources: Source[] }) {
       haptic="select"
       onPress={() => router.push({ pathname: '/sources', params: { list: JSON.stringify(sources) } })}
       accessibilityRole="button"
-      accessibilityLabel={`${sources.length} sources`}
+      accessibilityLabel={sources.length === 1 ? '1 source' : `${sources.length} sources`}
       style={{ alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 8, height: 36, paddingLeft: 8, paddingRight: 14, borderRadius: 18, backgroundColor: t.sunken }}>
       <View style={{ flexDirection: 'row' }}>
         {sites.slice(0, 3).map((s, i) => (
@@ -32,7 +32,7 @@ export function SourcesPill({ sources }: { sources: Source[] }) {
         ))}
       </View>
       <T v="callout" tone="ink2" style={{ fontWeight: '500' }}>
-        {sources.length} sources
+        {sources.length === 1 ? '1 source' : `${sources.length} sources`}
       </T>
     </Press>
   );

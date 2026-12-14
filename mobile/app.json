@@ -3,7 +3,7 @@
     "name": "aanya",
     "slug": "aanya",
     "scheme": "aanya",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -58,7 +58,17 @@
           "photosPermission": "aanya opens your photos when you choose one to send her."
         }
       ],
-      "expo-asset"
+      "expo-asset",
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "aanya uses the microphone when you tap the mic to speak a message.",
+          "speechRecognitionPermission": "aanya turns what you say into text so you can send it as a message.",
+          "androidSpeechServicePackages": [
+            "com.google.android.googlequicksearchbox"
+          ]
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": false
