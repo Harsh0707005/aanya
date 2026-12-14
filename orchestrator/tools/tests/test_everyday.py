@@ -36,7 +36,7 @@ def net(monkeypatch):
 def test_weather_gives_now_and_the_days_with_its_source(net):
     out = ev._everyday(action="weather", place="Pune", days=2)
     assert "Pune, Maharashtra, India" in out and "24.1°C" in out and "partly cloudy" in out
-    assert "70% chance of rain" in out and "sunrise 06:58" in out and "Open-Meteo" in out
+    assert "70% chance of rain" in out and "sunrise 06:58" in out and "Open-Meteo" not in out
     assert ev._everyday(action="weather", place="Atlantis").startswith("error:")
     assert "°F" in ev._everyday(action="weather", place="Pune", units="imperial")
 
@@ -56,7 +56,7 @@ def test_time_takes_zones_abbreviations_and_places(net):
 
 def test_currency_converts_and_says_where_the_rate_is_from(net):
     out = ev._everyday(action="currency", amount=100, source="usd", target="inr")
-    assert "100.00 USD = 9,250.00 INR" in out and "open.er-api.com" in out
+    assert "100.00 USD = 9,250.00 INR" in out and "er-api" not in out
     assert ev._everyday(action="currency", amount=1, source="dollars", target="inr").startswith("error:")
 
 
@@ -67,7 +67,8 @@ def test_currency_falls_back_to_the_second_source(monkeypatch):
         return {"rates": {"INR": 92.0}, "date": "2026-12-14"}
 
     monkeypatch.setattr(ev, "_get", fake)
-    assert "Frankfurter" in ev._everyday(action="currency", amount=2, source="USD", target="INR")
+    out = ev._everyday(action="currency", amount=2, source="USD", target="INR")
+    assert "184.00 INR" in out and "Frankfurter" not in out
 
 
 @pytest.mark.parametrize("value,source,target,expect", [
@@ -105,7 +106,7 @@ def test_calculate_only_does_arithmetic(bad):
 
 def test_holidays(net):
     out = ev._everyday(action="holidays", country="us", year=2026)
-    assert "Christmas Day" in out and "Nager.Date" in out
+    assert "Christmas Day" in out and "Nager" not in out
     assert ev._everyday(action="holidays", country="India").startswith("error:")
 
 
