@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS initiatives (
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS initiatives_user ON initiatives (user_key, created_at);
+ALTER TABLE initiatives ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'lookup';
 CREATE TABLE IF NOT EXISTS initiative_state (
     user_key TEXT PRIMARY KEY,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
@@ -111,6 +112,15 @@ _ALLOWED_TOOLS = frozenset({
     "web_search", "search_memory", "search_knowledge", "list_knowledge",
     "global_knowledge", "task_note", "get_tool_schema",
 })
+
+# Looking in on the person's connected apps adds the app tools. They can only
+# read there: confirmations.set_read_only refuses every app action whose name
+# does not say it reads, whatever the model asks for.
+_APP_TOOLS = frozenset({
+    "composio_search_tools", "composio_get_tool_schemas", "composio_multi_execute_tool", "app_accounts",
+})
+_APPS_GAP_H = 2.5        # at least this long between two looks at their apps
+_APPS_DAILY_MAX = 8      # and no more than this many looks a day
 
 _run_lock = threading.Lock()   # one thinking pass at a time in this process
 
@@ -360,19 +370,61 @@ def recent_initiatives(days: int = 14, limit: int = 20) -> list[dict]:
         conn.close()
 
 
-def _started_today() -> int:
+def _started_today(kind: str = "lookup") -> int:
     conn = _connect()
     if conn is None:
         return 10 ** 6   # no store: never start work we could not record
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT count(*) FROM initiatives WHERE user_key = %s "
-                        "AND created_at > now() - interval '24 hours'", (_key(),))
+            cur.execute("SELECT count(*) FROM initiatives WHERE user_key = %s AND kind = %s "
+                        "AND created_at > now() - interval '24 hours'", (_key(), kind))
             return int(cur.fetchone()[0])
     except Exception:  # noqa: BLE001
         return 10 ** 6
     finally:
         conn.close()
+
+
+def _last_apps_look() -> datetime | None:
+    """When she last looked in on their connected apps on her own."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT max(created_at) FROM initiatives WHERE user_key = %s AND kind = 'apps'", (_key(),))
+            row = cur.fetchone()
+            return row[0] if row else None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        conn.close()
+
+
+def _apps_due(looked: datetime | None) -> bool:
+    """Whether enough time has passed to look in on their apps again. The
+    timing is decided here; the model only decides what to look for."""
+    if looked is not None and _now() - looked < timedelta(hours=_APPS_GAP_H):
+        return False
+    return _started_today("apps") < _APPS_DAILY_MAX
+
+
+def connected_apps() -> list[str]:
+    """The apps this person has connected, as plain labels ("Gmail (Personal)").
+    Whatever they are: nothing here knows one kind of app from another."""
+    try:
+        from . import composio_link
+
+        if not composio_link.configured():
+            return []
+        out = []
+        for slug, rows in sorted(composio_link._accounts().items()):
+            names = [str(r.get("name") or "") for r in rows if r.get("status") == "connected"]
+            if names:
+                out.append(f"{composio_link.app_name(slug)} ({', '.join(n for n in names if n) or 'connected'})")
+        return out
+    except Exception:  # noqa: BLE001
+        return []
 
 
 # ------------------------------------------------------- what the person said
@@ -445,7 +497,7 @@ def _settle_reactions() -> None:
 
 _THINK_SYSTEM = """You are the part of a personal assistant (aanya) that decides, on her own, whether to go and do something useful for the person she works for. Nobody has asked for anything right now.
 
-You get: the local time, what she knows of where they are, her current list of the person's INTERESTS, what the person has ASKED recently (their own words), and what she already did on her own lately and how they took it.
+You get: the local time, what she knows of where they are, her current list of the person's INTERESTS, what the person has ASKED recently (their own words), the APPS they have connected to her, and what she already did on her own lately and how they took it.
 
 Do two things and answer with one JSON object.
 
@@ -458,13 +510,16 @@ Do two things and answer with one JSON object.
 - She can only LOOK THINGS UP (web search and her own notes). Never propose anything that sends, books, buys, posts, messages someone or changes anything.
 - Do not repeat something she did in the last few days unless there is reason to think it changed. If they ignored her last notes about a topic, leave that topic alone.
 - Never act on something sensitive they did not raise as a want (health, money trouble, relationships, legal matters).
-- When acting: "act" = {"interest_id": id or null, "topic": the interest's topic, "title": a short label, "brief": a complete instruction to a researcher saying exactly what to look for and what a good result would contain, "why": one sentence, in her voice to the person, saying what they said or did that made her look (for example "You were looking for ML internships last week")}.
+- Their connected apps are a second reason to act, and need no interest behind them. They connected those apps so that she can keep an eye on them. The APPS section says whether a look is DUE. When it says a look is due, do it: "act" is the apps look, and the usual "mostly null" does not apply (the one exception is a lookup for an interest that is clearly more pressing right now). When it says a look is not due, do not propose one. She looks to see whether anything new there needs them: whatever "needs them" means for that kind of app (something waiting on an answer, something happening soon, something due or overdue, something that changed, broke or was assigned to them). Work out from the app what is worth checking; do not limit yourself to any one kind of app. For this, "act" has "kind": "apps", "interest_id": null, "topic": "connected apps", and a "brief" that names which of the listed apps to read and what to look for in each. She only reads; she never replies, accepts, edits or changes anything there. Do not look in again when the list says she looked very recently, and skip apps where there is plainly nothing to watch.
+- When acting: "act" = {"kind": "lookup" (or "apps" as above), "interest_id": id or null, "topic": the interest's topic, "title": a short label, "brief": a complete instruction to a researcher saying exactly what to look for and what a good result would contain, "why": one sentence, in her voice to the person, saying what they said or did that made her look (for example "You were looking for ML internships last week")}.
 
 Answer with JSON only: {"interests": [...], "act": null or {...}}"""
 
 _JUDGE_SYSTEM = """You are aanya, a personal assistant. You went and looked something up for the person on your own, without being asked. Decide whether what you found is worth their attention, and if so write the note.
 
 Tell them only when there is something concrete and new that they can use: specific openings, places, prices, dates, links or a clear next step. If the search found nothing, nothing new, or only general information they could have guessed, do not tell them.
+
+When you were looking in on their own connected apps, the bar is whether it needs THEM, soon: someone waiting on their answer, something starting or due shortly, something that failed or changed and affects them. Routine mail, newsletters, receipts, automatic notices and things already dealt with are not worth a note. If several things qualify, give the most pressing first. Start that note with the thing itself, not with why you looked.
 
 The note, when you write one:
 - starts with why you looked, from the reason given (what they said or did);
@@ -540,7 +595,8 @@ def _when(stamp) -> str:
     return "today" if days < 1 else ("yesterday" if days < 2 else f"{int(days)} days ago")
 
 
-def _think_input(interests: list[dict], requests: list[dict], done: list[dict], person: str, local: datetime) -> str:
+def _think_input(interests: list[dict], requests: list[dict], done: list[dict], person: str, local: datetime,
+                 apps: list[str] | None = None, apps_looked: datetime | None = None) -> str:
     parts = [f"Local time: {local.strftime('%A %d %B %Y, %H:%M')}"]
     if person:
         parts.append("About them: " + person)
@@ -550,6 +606,10 @@ def _think_input(interests: list[dict], requests: list[dict], done: list[dict], 
     parts.append("WHAT THEY ASKED RECENTLY (oldest first):\n" + (
         "\n".join(f"- [{_when(r['created_at'])}] {' '.join(str(r['query']).split())[:300]}" for r in requests)
         or "(nothing new since she last thought about this)"))
+    if apps:
+        parts.append("APPS THEY HAVE CONNECTED (she can read these, never change them): " + "; ".join(apps)
+                     + "\nShe last looked in on them: " + (_when(apps_looked) if apps_looked else "never")
+                     + "\nA look is " + ("DUE now." if _apps_due(apps_looked) else "not due yet."))
     parts.append("WHAT SHE DID ON HER OWN LATELY (when; what; outcome; how they took it):\n" + (
         "\n".join(f"- {_when(d['created_at'])}; {d['title']} ({d.get('topic') or 'no topic'}); "
                   f"{'told them' if d['status'] == 'delivered' else 'found nothing worth telling' if d['status'] == 'silent' else d['status']}; "
@@ -575,8 +635,14 @@ def _excluded_tools() -> set[str]:
     return set(registered_names()) - _ALLOWED_TOOLS
 
 
-def _do_work(initiative_id: int, title: str, brief: str) -> str:
+def _excluded_tools_for(kind: str) -> set[str]:
+    excluded = _excluded_tools()
+    return excluded - _APP_TOOLS if kind == "apps" else excluded
+
+
+def _do_work(initiative_id: int, title: str, brief: str, kind: str = "lookup", since: datetime | None = None) -> str:
     """Run her own task with look-only tools; return what it found ('' on failure)."""
+    from . import confirmations
     from .core import run as core_run
 
     cancel = threading.Event()
@@ -591,13 +657,29 @@ def _do_work(initiative_id: int, title: str, brief: str) -> str:
         "Report what you found, concretely: names, what each is, dates, prices, links. If there is "
         "nothing new or nothing worth their time, say exactly that in one line."
     )
+    if kind == "apps":
+        window = since.strftime("%d %B %Y %H:%M UTC") if since else "the last day"
+        request = (
+            "You are looking in on the apps the person connected to you, on your own; nobody asked "
+            "just now, and nobody is waiting. You may only READ from those apps. Do not reply, send, "
+            "accept, edit, mark, archive, delete or change anything in them: anything that is not a "
+            "read will be refused.\n\n"
+            f"{brief}\n\n"
+            f"Look only at what is new since {window}. Use the app tools to find the right read "
+            "actions for each app, and name the account when an app has more than one.\n\n"
+            "Report only what needs the person soon, concretely: who or what, when, and what it asks "
+            "of them. Leave out routine and automatic items. If nothing needs them, say exactly that "
+            "in one line."
+        )
+    read_only = confirmations.set_read_only(True)
     try:
         return core_run(request, source=f"initiative:{initiative_id}:{title}",
-                        exclude_tools=_excluded_tools(), cancel_event=cancel) or ""
+                        exclude_tools=_excluded_tools_for(kind), cancel_event=cancel) or ""
     except Exception as exc:  # noqa: BLE001
         print(f"[initiative] work failed: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr)
         return ""
     finally:
+        confirmations.reset_read_only(read_only)
         timer.cancel()
 
 
@@ -653,10 +735,10 @@ def deliver(message: str, title: str = "") -> tuple[str | None, int | None]:
     return cid, exchange_id
 
 
-def _next_think(active: bool) -> datetime:
+def _next_think(active: bool, watching: bool = False) -> datetime:
     """Irregular on purpose: 2-5 hours while there is something to think about,
-    6-12 when there is not."""
-    lo, hi = (2.0, 5.0) if active else (6.0, 12.0)
+    6-12 when there is not, and 1-2.5 when there are connected apps to keep an eye on."""
+    lo, hi = (1.0, 2.5) if watching else (2.0, 5.0) if active else (6.0, 12.0)
     return _now() + timedelta(hours=random.uniform(lo, hi))
 
 
@@ -693,16 +775,18 @@ def _think_locked(state: dict, out: dict, force: bool) -> dict:
     interests = list_interests()
     requests = _requests_since(state["seen_exchange_id"])
     done = recent_initiatives()
-    if not interests and not requests:
+    apps = connected_apps()
+    apps_looked = _last_apps_look() if apps else None
+    if not interests and not requests and not apps:
         out["reason"] = "nothing to go on yet"
         _set_state(last_think_at=_now(), next_think_at=_next_think(False))
         return out
 
-    decision = _ask_json(_THINK_SYSTEM, _think_input(interests, requests, done, person, local))
+    decision = _ask_json(_THINK_SYSTEM, _think_input(interests, requests, done, person, local, apps, apps_looked))
     out["ran"] = True
     if decision is None:
         out["reason"] = "could not decide"
-        _set_state(last_think_at=_now(), next_think_at=_next_think(bool(interests)))
+        _set_state(last_think_at=_now(), next_think_at=_next_think(bool(interests), bool(apps)))
         return out
 
     known = {i["id"] for i in interests}
@@ -720,13 +804,27 @@ def _think_locked(state: dict, out: dict, force: bool) -> dict:
         _set_state(seen_exchange_id=max(r["id"] for r in requests))
     interests = list_interests()
     out["interests"] = len(interests)
-    _set_state(last_think_at=_now(), next_think_at=_next_think(bool(interests)))
+    _set_state(last_think_at=_now(), next_think_at=_next_think(bool(interests), bool(apps)))
 
     act = decision.get("act")
     if not isinstance(act, dict) or not act.get("brief") or not act.get("title"):
         out["reason"] = "nothing worth doing now"
         return out
-    if _started_today() >= _daily_max():
+    kind = "apps" if str(act.get("kind") or "").strip().lower() == "apps" else "lookup"
+    if kind == "apps":
+        # Looking in on their apps has its own pace, kept in code: not too often, whatever was decided.
+        if not apps:
+            out["reason"] = "no apps are connected"
+            return out
+        if apps_looked and _now() - apps_looked < timedelta(hours=_APPS_GAP_H):
+            out["reason"] = "looked at their apps a little while ago"
+            return out
+        if not _apps_due(apps_looked):
+            out["reason"] = "looked at their apps enough for today"
+            return out
+        if not str(act.get("why") or "").strip():
+            act["why"] = "You connected these apps, so I looked in on them."
+    elif _started_today() >= _daily_max():
         out["reason"] = "daily limit reached"
         return out
     why = " ".join(str(act.get("why") or "").split())
@@ -734,25 +832,30 @@ def _think_locked(state: dict, out: dict, force: bool) -> dict:
         out["reason"] = "no reason given, so not started"   # every note must say where it came from
         return out
     interest_id = act.get("interest_id") if act.get("interest_id") in {i["id"] for i in interests} else None
-    if interest_id is None and act.get("topic"):
+    if kind == "apps":
+        interest_id = None
+    elif interest_id is None and act.get("topic"):
         interest_id = next((i["id"] for i in interests if i["topic"].lower() == str(act["topic"]).lower()), None)
     if interest_id is not None and next((i for i in interests if i["id"] == interest_id), {}).get("current", 1) < _ACTIVE_FLOOR:
         out["reason"] = "that interest has faded"
         return out
 
     title = " ".join(str(act["title"]).split())[:80]
-    initiative_id = _record_start(interest_id, title, str(act["brief"]), why)
+    initiative_id = _record_start(interest_id, title, str(act["brief"]), why, kind)
     if initiative_id is None:
         out["reason"] = "could not record the work, so not started"
         return out
     out["acted"] = title
     print(f"[initiative] started on her own: {title} ({why})", file=sys.stderr, flush=True)
-    result = _do_work(initiative_id, title, str(act["brief"]))
+    since = (apps_looked or _now() - timedelta(hours=24)) if kind == "apps" else None
+    result = (_do_work(initiative_id, title, str(act["brief"]), kind, since) if kind == "apps"
+              else _do_work(initiative_id, title, str(act["brief"])))
     if not result.strip() or result.strip() == "(cancelled)":
         _record_finish(initiative_id, "failed", result, None, None)
         out["reason"] = "the work did not finish"
         return out
-    verdict = _ask_json(_JUDGE_SYSTEM, f"WHY YOU LOOKED: {why}\n\nWHAT YOU SET OUT TO FIND: {act['brief']}\n\n"
+    looked_at = "their own connected apps" if kind == "apps" else "the web"
+    verdict = _ask_json(_JUDGE_SYSTEM, f"WHERE YOU LOOKED: {looked_at}\n\nWHY YOU LOOKED: {why}\n\nWHAT YOU SET OUT TO FIND: {act['brief']}\n\n"
                                        f"WHAT YOU FOUND:\n{result[:12000]}")
     message = (verdict or {}).get("message") if verdict else ""
     if not verdict or not verdict.get("tell") or not str(message or "").strip():
@@ -766,14 +869,14 @@ def _think_locked(state: dict, out: dict, force: bool) -> dict:
     return out
 
 
-def _record_start(interest_id, title: str, brief: str, why: str) -> int | None:
+def _record_start(interest_id, title: str, brief: str, why: str, kind: str = "lookup") -> int | None:
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
-            cur.execute("INSERT INTO initiatives (user_key, interest_id, title, brief, why) "
-                        "VALUES (%s, %s, %s, %s, %s) RETURNING id", (_key(), interest_id, title, brief, why))
+            cur.execute("INSERT INTO initiatives (user_key, interest_id, title, brief, why, kind) "
+                        "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id", (_key(), interest_id, title, brief, why, kind))
             new_id = cur.fetchone()[0]
             if interest_id is not None:
                 cur.execute("UPDATE interests SET last_acted_at = now(), times_acted = times_acted + 1 "

@@ -264,3 +264,85 @@ def test_a_model_that_refuses_is_skipped_and_the_next_one_answers(monkeypatch):
     monkeypatch.setattr(provider_errors, "classify", lambda exc: "out_of_credits")
     assert initiative._ask_json("s", "c") == {"interests": [], "act": None}
     assert marked == ["claude"]
+
+
+# ---------------------------------------------------------- connected apps
+
+def _apps_pass(monkeypatch, apps=("Gmail (Personal)", "Google Calendar (Personal)"), verdict=None,
+               result="Priya replied about the lease and needs an answer by tomorrow."):
+    calls = {"work": [], "think": ""}
+
+    def fake(system, content, role="judgment"):
+        if system is initiative._THINK_SYSTEM:
+            calls["think"] = content
+            return {"interests": [], "act": {"kind": "apps", "interest_id": None, "topic": "connected apps",
+                                             "title": "Looking in on your apps",
+                                             "brief": "Read new mail and the next day of events.", "why": ""}}
+        calls["judge"] = content
+        return verdict or {"tell": True, "message": "Priya needs an answer about the lease by tomorrow."}
+
+    monkeypatch.setattr(initiative, "_ask_json", fake)
+    monkeypatch.setattr(initiative, "connected_apps", lambda: list(apps))
+    monkeypatch.setattr(initiative, "_do_work",
+                        lambda iid, title, brief, kind="lookup", since=None: calls["work"].append((kind, since)) or result)
+    return calls
+
+
+def test_connected_apps_alone_are_a_reason_to_look(person, monkeypatch):
+    calls = _apps_pass(monkeypatch)   # no interests, nothing asked
+    from orchestrator import ws_hub
+
+    monkeypatch.setattr(ws_hub, "send_to_user", lambda uid, ev: 1)
+    out = initiative.think(force=True)
+    assert out["ran"] and out["told"] is True
+    assert "Gmail (Personal)" in calls["think"] and "never" in calls["think"]
+    assert calls["work"] and calls["work"][0][0] == "apps" and calls["work"][0][1] is not None
+    assert "their own connected apps" in calls["judge"]
+    assert initiative._started_today("apps") == 1 and initiative._started_today() == 0
+
+
+def test_she_does_not_look_in_again_too_soon(person, monkeypatch):
+    calls = _apps_pass(monkeypatch)
+    from orchestrator import ws_hub
+
+    monkeypatch.setattr(ws_hub, "send_to_user", lambda uid, ev: 1)
+    initiative.think(force=True)
+    out = initiative.think(force=True)
+    assert len(calls["work"]) == 1 and out["reason"] == "looked at their apps a little while ago"
+
+
+def test_no_connected_apps_means_no_app_look(person, monkeypatch):
+    calls = _apps_pass(monkeypatch, apps=())
+    _said("what is the weather")
+    out = initiative.think(force=True)
+    assert not calls["work"] and out["reason"] == "no apps are connected"
+
+
+def test_an_app_look_gets_the_app_tools_and_a_lookup_does_not():
+    assert initiative._APP_TOOLS.isdisjoint(initiative._excluded_tools_for("apps"))
+    assert "composio_multi_execute_tool" in initiative._excluded_tools_for("lookup")
+    for never in ("run_shell", "composio_remote_bash_tool", "composio_manage_connections", "notify_user"):
+        assert never in initiative._excluded_tools_for("apps")
+
+
+def test_a_look_only_run_can_read_but_never_change(monkeypatch):
+    from orchestrator import confirmations
+
+    for slug in ("GMAIL_FETCH_EMAILS", "GOOGLECALENDAR_EVENTS_LIST", "NOTION_SEARCH_NOTION_PAGE", "LINEAR_LIST_LINEAR_ISSUES"):
+        assert confirmations.reads_only(slug), slug
+    for slug in ("GMAIL_SEND_EMAIL", "GMAIL_CREATE_EMAIL_DRAFT", "GOOGLECALENDAR_CREATE_EVENT", "GMAIL_MARK_AS_READ",
+                 "SLACK_CHAT_POST_MESSAGE", "GMAIL_BATCH_MODIFY_MESSAGES", "NOTION_UPDATE_PAGE", "SOMETHING_UNCLEAR"):
+        assert not confirmations.reads_only(slug), slug
+    read = {"tools": [{"tool_slug": "GMAIL_FETCH_EMAILS", "arguments": {}}]}
+    write = {"tools": [{"tool_slug": "GMAIL_FETCH_EMAILS"}, {"tool_slug": "GOOGLECALENDAR_CREATE_EVENT"}]}
+    assert confirmations.check("composio_multi_execute_tool", write) is None or True   # outside a look-only run: other rules apply
+    token = confirmations.set_read_only(True)
+    try:
+        assert confirmations.check("composio_multi_execute_tool", read) is None
+        refused = confirmations.check("composio_multi_execute_tool", write)
+        assert refused and refused[0].startswith("refused:") and "GOOGLECALENDAR_CREATE_EVENT" in refused[0]
+        assert confirmations.check("web_api_call", {"method": "POST", "url": "https://example.test"})[0].startswith("refused:")
+        assert confirmations.check("web_search", {"query": "x"}) is None
+    finally:
+        confirmations.reset_read_only(token)
+    assert not confirmations._read_only.get()

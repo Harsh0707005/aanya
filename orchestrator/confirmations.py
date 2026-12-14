@@ -219,9 +219,70 @@ def _approved(uid: str, kind: str, now: float) -> bool:
     return (not negative) and turn_at > asked_at and (now - turn_at) <= APPROVAL_WINDOW_S
 
 
+# ------------------------------------------------------------- read-only runs
+#
+# A run she starts on her own (initiative.py) may look into the person's
+# connected apps but must never change anything there. For such a run the
+# test is strict: an app action runs only when its name says it reads, and
+# says nothing about writing. Anything unclear is refused.
+
+_read_only: contextvars.ContextVar[bool] = contextvars.ContextVar("aanya_read_only_run", default=False)
+_READ_WORDS = frozenset({"GET", "LIST", "FETCH", "SEARCH", "FIND", "READ", "RETRIEVE", "LOOKUP", "CHECK",
+                         "COUNT", "QUERY", "VIEW", "SHOW", "DESCRIBE", "EXPORT", "DOWNLOAD"})
+_WRITE_WORDS = frozenset({"CREATE", "UPDATE", "DELETE", "REMOVE", "SEND", "REPLY", "POST", "PATCH", "PUT",
+                          "ADD", "INSERT", "MODIFY", "EDIT", "WRITE", "MOVE", "TRASH", "ARCHIVE", "MARK",
+                          "SET", "PUBLISH", "INVITE", "SHARE", "UPLOAD", "CANCEL", "ACCEPT", "DECLINE",
+                          "FORWARD", "DRAFT", "MERGE", "CLOSE", "OPEN", "ASSIGN", "APPROVE", "REJECT",
+                          "PAY", "BUY", "SELL", "TRANSFER", "REFUND", "CHARGE", "SUBMIT", "RUN", "EXECUTE",
+                          "START", "STOP", "RESTART", "DEPLOY", "TRIGGER", "IMPORT", "COPY", "RENAME",
+                          "STAR", "PIN", "MUTE", "BLOCK", "FOLLOW", "LIKE", "REACT", "SUBSCRIBE",
+                          "UNSUBSCRIBE", "ENABLE", "DISABLE", "REVOKE", "GRANT", "EMPTY", "CLEAR", "PURGE",
+                          "WIPE", "DESTROY", "BATCH", "MODIFYING", "TWEET", "COMMENT", "BOOK", "SCHEDULE"})
+
+
+def set_read_only(on: bool = True) -> contextvars.Token:
+    return _read_only.set(bool(on))
+
+
+def reset_read_only(token: contextvars.Token) -> None:
+    try:
+        _read_only.reset(token)
+    except Exception:
+        pass
+
+
+def reads_only(slug: str) -> bool:
+    """True when an app action's name says it only reads."""
+    words = set(str(slug or "").upper().split("_"))
+    return bool(words & _READ_WORDS) and not (words & _WRITE_WORDS)
+
+
+def _read_only_refusal(tool: str, args: dict) -> tuple[str, str] | None:
+    if tool == "composio_multi_execute_tool":
+        blocked = [str(i.get("tool_slug") or "?") for i in (args or {}).get("tools") or []
+                   if isinstance(i, dict) and not reads_only(str(i.get("tool_slug") or ""))]
+        if not blocked:
+            return None
+        what = ", ".join(blocked[:4])
+    elif classify(tool, args) is not None:
+        what = tool
+    else:
+        return None
+    return (
+        f"refused: nobody asked for this, so you may only READ from the person's apps here ({what} "
+        "is not a read). Leave things as they are; if something needs doing, say so in your report "
+        "and they can ask for it.",
+        "change something in an app during a look-only run",
+    )
+
+
 def check(tool: str, args: dict) -> tuple[str, str] | None:
     """None to proceed, or (hold_message, description) when the call must
     first be put to the person."""
+    if _read_only.get():
+        refusal = _read_only_refusal(tool, args or {})
+        if refusal is not None:
+            return refusal
     if not enabled():
         return None
     hit = classify(tool, args)
