@@ -25,6 +25,7 @@
     read_file: 'Reading a file…',
     view_image: 'Looking at an image…',
     send_file: 'Getting a file ready…',
+    edit_file: 'Making the changes…',
     make_image: 'Making the picture…',
     make_file: 'Finishing your document…',
     everyday: 'Looking that up…',

@@ -62,6 +62,8 @@ _PLATFORM = {
     "make_file", "read_file", "send_file",
     # pictures: own folder, metered, capped per person per day (tools/make_image.py)
     "make_image",
+    # direct edits: files resolved inside the caller's folder, the work runs in their sandbox
+    "edit_file",
     # the coding agents: run on the server, in the caller's workspace, sandboxed
     "cursor_agent", "claude_code",
     # a shell inside the caller's own server workspace, in the agents' sandbox

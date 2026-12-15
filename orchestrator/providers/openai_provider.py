@@ -122,6 +122,9 @@ def stream_chat(client, model: str, messages: list, kwargs: dict, sink, make_too
                         if slot["name"] == "make_image" and not slot.get("told") and hasattr(sink, "preparing"):
                             slot["told"] = True
                             sink.preparing("Making the picture")
+                        if slot["name"] == "edit_file" and not slot.get("told") and hasattr(sink, "preparing"):
+                            slot["told"] = True
+                            sink.preparing("Making the changes")
                         if slot["name"] == "make_file" and not slot.get("told") and len(slot["arguments"]) < 600:
                             named = re.search(r'"filename"\s*:\s*"([^"\\]{1,80})"', slot["arguments"])
                             if named and hasattr(sink, "preparing"):

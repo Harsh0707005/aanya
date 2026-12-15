@@ -45,6 +45,7 @@ _QUICK_RULES: dict[str, tuple[frozenset | None, float]] = {
     "app_accounts": (frozenset({"list", "connect"}), 12.0),
     "make_file": (None, 60.0),       # the writing happened in the call itself; this is the layout
     "make_image": (None, 90.0),      # about 10 s for one, longer for several
+    "edit_file": (None, 120.0),      # most edits take 1 to 5 s; a long video is the exception
 }
 MANAGER_QUICK_TOOLS = set(_QUICK_RULES)
 _QUICK_CALLS_PER_TURN = 6
@@ -173,7 +174,7 @@ def _disclosure_mode() -> str:
 # ~50k tokens of a ~68k-token prompt, and gpt-5 spends 6-11 s on that prompt
 # where it spends ~1 s on a small one; stubs cut the prompt roughly in half.
 _CORE_TOOLS = frozenset({
-    "everyday", "notify_user", "web_search", "lookup", "read_file", "make_file", "make_image", "send_file", "view_image", "screen_capture",
+    "everyday", "notify_user", "web_search", "lookup", "read_file", "make_file", "make_image", "edit_file", "send_file", "view_image", "screen_capture",
     "remember", "search_memory", "update_memory", "forget",
     "run_shell", "workspace_shell", "wait_for", "web_api_call", "remote_shell", "machines",
     "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_fill_form",

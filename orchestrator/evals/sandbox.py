@@ -26,7 +26,7 @@ BLOCKED_UNLESS_STUBBED = frozenset({
     "cursor_agent", "claude_code", "create_tool", "desktop_control", "device_remote",
     "zerodha_integration", "aws_integration", "godaddy_dns", "send_file", "share_with_user",
     "start_task", "resume_task", "schedule_task", "update_schedule", "manage_watchers",
-    "learn_mode", "mac_notification", "grok_image", "make_image", "grok_video", "captcha_solve",
+    "learn_mode", "mac_notification", "grok_image", "make_image", "edit_file", "grok_video", "captcha_solve",
     "playwright", "browser_connect", "whatsapp_contact", "meetings", "processes",
 })
 
