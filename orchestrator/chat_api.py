@@ -848,6 +848,33 @@ def download_file(file_id: str):
     )
 
 
+def _stored(file_id: str):
+    path = outbound_files.resolve(file_id) or attachments.resolve_upload(file_id)
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
+    return path
+
+
+@router.get("/files/{file_id}/preview")
+def preview_file(file_id: str) -> dict:
+    """How to show this file in the app: page pictures, text, or nothing."""
+    from . import file_preview
+
+    path = _stored(file_id)
+    return file_preview.describe(file_id, path, path.name.split("_", 1)[1] if "_" in path.name else path.name)
+
+
+@router.get("/files/{file_id}/preview/{number}")
+def preview_page(file_id: str, number: int):
+    from . import file_preview
+
+    _stored(file_id)                     # the same "is it yours" check as the file itself
+    made = file_preview.page(file_id, number)
+    if made is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no such page")
+    return FileResponse(made, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+
 @router.post("/transcribe")
 async def transcribe(file: UploadFile = File(...)) -> dict:
     """Push-to-talk: one recorded clip in, transcribed text out.

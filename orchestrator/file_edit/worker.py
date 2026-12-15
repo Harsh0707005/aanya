@@ -583,6 +583,21 @@ def pdf_images(p, s):
     return out
 
 
+def pdf_preview(p, s):
+    """Page pictures for looking at on a screen: light, and at most `limit` of them."""
+    import pypdfium2 as pdfium
+
+    doc, out = pdfium.PdfDocument(str(p)), []
+    for i in range(min(len(doc), int(num(s.get("limit"), 40)))):
+        page = doc[i]
+        w, h = page.get_size()
+        f = tmp(".jpg", f"p{i + 1:03d}")
+        page.render(scale=min(1500 / max(w, 1), 2200 / max(h, 1), 3)).to_pil().convert("RGB").save(f, quality=80)
+        out.append(f)
+        page.close()
+    return out
+
+
 # ------------------------------------------------------------- Office
 
 W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -1609,7 +1624,7 @@ def info(files, s):
 
 ONE = {
     "pdf": {"replace_text": pdf_replace, "redact": lambda p, s: pdf_replace(p, s, True), "keep_pages": pdf_pages, "delete_pages": pdf_delete, "split": pdf_split, "rotate": pdf_rotate,
-            "add_text": pdf_text, "text": pdf_text, "add_image": pdf_image, "overlay": pdf_image, "watermark": pdf_watermark, "page_numbers": pdf_numbers, "fill_form": pdf_form, "protect": pdf_protect, "unlock": pdf_unlock, "compress": pdf_compress},
+            "add_text": pdf_text, "text": pdf_text, "add_image": pdf_image, "overlay": pdf_image, "watermark": pdf_watermark, "page_numbers": pdf_numbers, "fill_form": pdf_form, "protect": pdf_protect, "unlock": pdf_unlock, "compress": pdf_compress, "preview_pages": pdf_preview},
     "image": {"resize": img_resize, "crop": img_crop, "pad": img_pad, "text": img_text, "add_text": img_text, "overlay": img_overlay, "add_image": img_overlay, "adjust": img_adjust, "blur_area": img_blur_area,
               "rotate": img_rotate, "round": img_round, "compress": img_compress, "remove_background": img_cutout,
               "watermark": lambda p, s: img_text(p, {"opacity": .45, "position": "center", **s})},

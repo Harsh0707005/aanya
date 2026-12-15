@@ -62,6 +62,14 @@ def _find(raw: str) -> tuple[Path | None, str | None]:
     return None, f"error: no file named {raw!r}. Recent files here: " + (", ".join(f.name for f in here) or "none")
 
 
+def command(paths: list[str], steps: list[dict], out: Path, name: str = "") -> tuple[list | None, dict | None, str | None]:
+    """The sandboxed command that runs the editor on these files (file_preview.py uses it too)."""
+    out.mkdir(parents=True, exist_ok=True)
+    job = json.dumps({"files": paths, "steps": steps, "out": str(out), "name": name})
+    python = "/usr/bin/python3" if user_workspace.confined() and os.path.exists("/usr/bin/python3") else sys.executable
+    return agent_sandbox.prepare("shell", [python, "-", job], str(out))
+
+
 def _edit_file(files, steps, name: str | None = None) -> str:
     files = [files] if isinstance(files, str) else list(files or [])
     if isinstance(steps, str):
@@ -97,11 +105,7 @@ def _edit_file(files, steps, name: str | None = None) -> str:
     if cutout and not careful:
         for s in clean:
             s.setdefault("light", True)
-    out = user_workspace.subdir("out")
-    job = json.dumps({"files": paths, "steps": clean, "out": str(out), "name": name or ""})
-    confined = user_workspace.confined()
-    python = "/usr/bin/python3" if confined and os.path.exists("/usr/bin/python3") else sys.executable
-    argv, env, problem = agent_sandbox.prepare("shell", [python, "-", job], str(out))
+    argv, env, problem = command(paths, clean, user_workspace.subdir("out"), name or "")
     if problem:
         return "error: files can't be edited on this server right now (its sandbox is not available)"
     with _AT_ONCE, (_ONE_CUTOUT if cutout else contextlib.nullcontext()):
