@@ -2982,11 +2982,11 @@
   // ── Attachments (drag & drop / native picker) ───────────────────
   // Server contract from the chat API (orchestrator/chat_api.py + attachments.py):
   // POST /upload (multipart field "file") → {id, filename, content_type, size, path};
-  // POST /ask/stream body gains attachments: [meta, ...]. The 25MB cap and
+  // POST /ask/stream body gains attachments: [meta, ...]. The 100MB cap and
   // filename→icon mapping are unit-tested in desktop/lib/attachments.js —
   // duplicated here (not required()'d) because the renderer has no module
   // system under contextIsolation.
-  const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+  const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 
   function newAttachId() {
     return 'att-' + Date.now() + Math.random().toString(36).slice(2, 8);

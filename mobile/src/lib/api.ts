@@ -124,7 +124,7 @@ export async function api<T = any>(path: string, opts: Options = {}): Promise<T>
   return data as T;
 }
 
-export type Upload = { id: string; filename: string; content_type: string; size: number; path: string };
+export type Upload = { id: string; filename: string; content_type: string; size: number; path: string; uri?: string };
 
 export async function uploadFile(uri: string, name: string, type: string, path = '/upload'): Promise<any> {
   const form = new FormData();
@@ -137,6 +137,6 @@ export async function uploadFile(uri: string, name: string, type: string, path =
     throw new ApiError('unreachable', 0);
   }
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw new ApiError(typeof data?.detail === 'string' ? data.detail : '', res.status);
+  if (!res.ok) throw new ApiError(res.status === 413 ? 'That file is too large to send.' : typeof data?.detail === 'string' ? data.detail : '', res.status);
   return data;
 }

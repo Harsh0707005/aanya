@@ -16,7 +16,7 @@
 
 // Mirrors orchestrator/attachments.py's _MAX_UPLOAD_BYTES — kept in sync by
 // hand (same convention as this project's other server-mirrored constants).
-const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+const UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
 
 // Same accept-style list as web/src/components/Composer.tsx's file input,
 // translated to dialog.showOpenDialog's {name, extensions} filter shape

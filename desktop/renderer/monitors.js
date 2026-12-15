@@ -92,7 +92,7 @@
     pending: null,          // { taskId, prompt, before, token, startedAt, misses, timer } while a create runs
   };
 
-  var MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+  var MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
   var CONTROL_MISSING = 'That isn\u2019t available yet, so nothing was changed.';
   var CONTROL_MISSING_DEV = 'These controls aren\u2019t on this server yet (404). Start, stop, remove, and create didn\u2019t run, so nothing was changed.';
   var CREATE_POLL_MS = 2500;
@@ -1502,7 +1502,7 @@
         meta: null,
       };
       if (item.size != null && item.size > MAX_UPLOAD_BYTES) {
-        item.error = 'File too large \u2014 max 25 MB.';
+        item.error = 'File too large \u2014 max 100 MB.';
       } else {
         item.uploading = true;
         queue.push(item);

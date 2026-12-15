@@ -167,3 +167,19 @@ def test_media_tasks_skip_review(monkeypatch, title, request_text, files):
 def test_code_tasks_still_get_reviewed(monkeypatch):
     task, reviewed = _run_code_task(monkeypatch, "Monitors tab", "add an enable toggle to the monitors tab", [])
     assert reviewed == ["add an enable toggle to the monitors tab"]
+
+
+def test_a_finished_document_is_attached_on_the_shared_server(run, tmp_path, monkeypatch):
+    home = tmp_path / "ws"
+    doc, other = _make(home / "out" / "invoice.pdf", b"%PDF-1.4"), _make(tmp_path / "elsewhere.pdf", b"%PDF-1.4")
+    monkeypatch.setattr(outbound_files, "_shared_workspace", lambda: home.resolve())
+    assert [a["filename"] for a in outbound_files.attach_media_paths(f"Ready: {doc} and {other}")] == ["invoice.pdf"]
+
+
+def test_the_shared_folder_is_only_used_for_confined_people(monkeypatch, tmp_path):
+    from orchestrator import user_workspace
+
+    assert outbound_files._shared_workspace() is None
+    monkeypatch.setattr(user_workspace, "confined", lambda *a: True)
+    monkeypatch.setattr(user_workspace, "root", lambda *a: tmp_path)
+    assert outbound_files._shared_workspace() == tmp_path.resolve()

@@ -10,7 +10,7 @@ clock the user is looking at. Using UTC caused a real bug: for a user in IST
 the model was told the wrong date and mis-resolved "today".
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 def get_current_datetime() -> datetime:
@@ -34,7 +34,8 @@ def format_current_datetime_for_prompt() -> str:
     iso_format = now.isoformat()
     tz_label = now.strftime("%Z") or now.strftime("%z")
     readable_format = now.strftime(f"%A, %B %d, %Y at %H:%M:%S {tz_label}").rstrip()
-    line = f"Current date and time: {iso_format} ({readable_format})"
+    tomorrow = now + timedelta(days=1)
+    line = f"Current date and time: {iso_format} ({readable_format}). Tomorrow is {tomorrow:%A, %B} {tomorrow.day}, {tomorrow.year}"
     try:
         from .. import user_time
 

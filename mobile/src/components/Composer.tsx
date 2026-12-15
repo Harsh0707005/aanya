@@ -6,7 +6,7 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useEffect, useRef, useState } from 'react';
-import { Modal, StyleSheet, TextInput, View } from 'react-native';
+import { ActivityIndicator, Modal, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { plainError, uploadFile, type Upload } from '@/lib/api';
@@ -64,25 +64,36 @@ export function Composer({
   useEffect(() => () => live.current?.cancel(), []);
 
   const uploading = files.some((f) => !f.upload && !f.failed);
-  const ready = (text.trim().length > 0 || files.some((f) => f.upload)) && !uploading && !busy;
+  const broken = files.some((f) => f.failed);
+  // Never sent without something you attached: she would say she got nothing.
+  const ready = (text.trim().length > 0 || files.some((f) => f.upload)) && !uploading && !broken && !busy;
 
   // Whatever the source, an attachment is shown at once and uploaded behind it.
   function add(items: Picked[]) {
     if (!items.length) return;
     setFiles((f) => [...f, ...items.filter((p) => !f.some((x) => x.uri === p.uri))].slice(0, 8));
-    for (const p of items) {
-      uploadFile(p.uri, p.name, p.type)
-        .then((upload) => setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, upload } : x))))
-        .catch((e) => {
-          setNote(plainError(e));
-          setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, failed: true } : x)));
-        });
-    }
+    for (const p of items) upload(p);
+  }
+
+  // Tried twice (a phone changes networks mid-upload often enough); after that
+  // it says so on the item itself, and tapping it tries again.
+  function upload(p: Picked, tries = 2) {
+    setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, failed: false } : x)));
+    uploadFile(p.uri, p.name, p.type)
+      .then((done) => {
+        setNote('');
+        setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, upload: { ...done, uri: p.uri }, failed: false } : x)));
+      })
+      .catch((e) => {
+        if (tries > 1 && (!e?.status || e.status >= 500)) return void setTimeout(() => upload(p, tries - 1), 1200);
+        setNote(`${p.name}: ${plainError(e)} Tap it to try again, or remove it.`);
+        setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, failed: true } : x)));
+      });
   }
 
   async function pickPhotos() {
-    const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85, allowsMultipleSelection: true, selectionLimit: 4 });
-    if (!res.canceled) add(res.assets.map((a, i) => ({ uri: a.uri, name: a.fileName || `photo-${Date.now()}-${i}.jpg`, type: a.mimeType || 'image/jpeg', size: a.fileSize })));
+    const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images', 'videos'], quality: 0.85, allowsMultipleSelection: true, selectionLimit: 8 });
+    if (!res.canceled) add(res.assets.map((a, i) => ({ uri: a.uri, name: a.fileName || (a.type === 'video' ? `video-${Date.now()}-${i}.mp4` : `photo-${Date.now()}-${i}.jpg`), type: a.mimeType || (a.type === 'video' ? 'video/mp4' : 'image/jpeg'), size: a.fileSize })));
   }
 
   async function pickFiles() {
@@ -190,6 +201,7 @@ export function Composer({
   function send() {
     if (!ready) return;
     live.current?.cancel();
+    Haptics.selectionAsync().catch(() => {});
     onSend(text.trim(), files.filter((f) => f.upload).map((f) => f.upload!) as Upload[]);
     setText('');
     setFiles([]);
@@ -220,15 +232,22 @@ export function Composer({
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, padding: 6 }}>
             {files.map((f) => (
               <View key={f.uri}>
-                <Press onPress={() => setViewing(f)} accessibilityLabel={`Preview ${f.name}`}>
+                <Press onPress={() => (f.failed ? upload(f) : setViewing(f))} accessibilityLabel={f.failed ? `Try ${f.name} again` : `Preview ${f.name}`}>
                   {isImage(f) ? (
-                    <Image source={{ uri: f.uri }} style={{ width: 60, height: 60, borderRadius: 12, opacity: f.upload ? 1 : 0.5 }} />
+                    <View>
+                      <Image source={{ uri: f.uri }} style={{ width: 60, height: 60, borderRadius: 12, opacity: f.upload ? 1 : 0.45, borderWidth: f.failed ? 2 : 0, borderColor: t.danger }} />
+                      {f.upload ? null : (
+                        <View pointerEvents="none" style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center' }]}>
+                          {f.failed ? <T v="caption" tone="danger" style={{ fontWeight: '700' }}>Retry</T> : <ActivityIndicator size="small" color={t.ink2} />}
+                        </View>
+                      )}
+                    </View>
                   ) : (
                     <View style={{ height: 60, maxWidth: 190, paddingHorizontal: 12, borderRadius: 12, backgroundColor: t.sunken, flexDirection: 'row', alignItems: 'center', gap: 8, opacity: f.upload ? 1 : 0.5 }}>
                       <Icon name="file" color={t.ink2} size={22} weight={1.7} />
                       <View style={{ flexShrink: 1 }}>
                         <T v="caption" numberOfLines={1} style={{ fontWeight: '600', color: t.ink }}>{f.name}</T>
-                        <T v="caption" tone={f.failed ? 'danger' : 'ink3'}>{f.failed ? "Couldn't add" : f.upload ? sizeText(f.size) : 'Adding…'}</T>
+                        <T v="caption" tone={f.failed ? 'danger' : 'ink3'}>{f.failed ? "Didn't upload. Retry" : f.upload ? sizeText(f.size) : 'Adding…'}</T>
                       </View>
                     </View>
                   )}

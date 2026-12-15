@@ -1,13 +1,16 @@
 import { api } from './api';
 import type { ConnectRequest } from './apps';
 
+// Something attached to a message. `uri` is the copy already on this phone, so
+// what you send is on screen at once, before the server has been asked for it.
+export type Att = { id: string; name: string; type: string; size?: number; uri?: string };
+
 export type Msg = {
   key: string;
   sid?: number; // the saved message this came from
   who: 'you' | 'aanya';
   text: string;
-  images?: string[];
-  files?: string[]; // names of attached files that are not pictures
+  atts?: Att[];
   fresh?: boolean; // arrived in this session: gets an entrance
   problem?: boolean;
   connect?: ConnectRequest[]; // apps she asked to have connected in this reply
@@ -16,12 +19,21 @@ export type Msg = {
 export const PAGE = 30;
 const DONE = new Set(['done', 'failed', 'cancelled', 'interrupted']);
 
-export function fileNames(list: any[] | null | undefined) {
-  return (list || []).filter((a) => !String(a?.content_type || '').startsWith('image/')).map((a) => String(a?.filename || a?.name || 'file'));
-}
+const BY_NAME: [RegExp, string][] = [
+  [/\.(png|jpe?g|gif|webp|heic)$/i, 'image/*'],
+  [/\.(mp4|mov|m4v|webm)$/i, 'video/mp4'],
+];
 
-export function imageIds(list: any[] | null | undefined) {
-  return (list || []).filter((a) => String(a?.content_type || '').startsWith('image/') && a?.id).map((a) => String(a.id));
+export function toAtts(list: any[] | null | undefined): Att[] {
+  const seenIds = new Set<string>();
+  return (list || []).flatMap((a) => {
+    const id = String(a?.id || '');
+    if (!id || seenIds.has(id)) return [];
+    seenIds.add(id);
+    const name = String(a?.filename || a?.name || 'file');
+    const type = String(a?.content_type || '') || BY_NAME.find(([re]) => re.test(name))?.[1] || 'application/octet-stream';
+    return [{ id, name, type, size: Number(a?.size) || undefined, uri: a?.uri }];
+  });
 }
 
 // Is a helper she started for this conversation still going? Asked of the
@@ -47,18 +59,21 @@ export function toMsgs(messages: any[], processing: boolean) {
   for (const m of messages) {
     const sid = typeof m.id === 'number' ? m.id : undefined;
     const q = String(m.query || '').trim();
-    const sentFiles = fileNames(m.user_attachments);
-    if (q || sentFiles.length || imageIds(m.user_attachments).length) out.push({ key: `q${m.id}`, sid, who: 'you', text: q, images: imageIds(m.user_attachments), files: sentFiles.length ? sentFiles : undefined });
+    const sent = toAtts(m.user_attachments);
+    if (q || sent.length) out.push({ key: `q${m.id}`, sid, who: 'you', text: q, atts: sent });
     if (m.pending) {
       working = true;
       continue;
     }
     const a = String(m.response || '').trim();
-    if (a) out.push({ key: `a${m.id}`, sid, who: 'aanya', text: a, images: imageIds(m.attachments), connect: Array.isArray(m.connect) && m.connect.length ? m.connect : undefined });
+    // What she made belongs with the message that says it is ready.
+    const made = toAtts(m.attachments);
+    const later = String(m.outcome || '').trim() && String(m.outcome || '').trim() !== a;
+    if (a || (made.length && !later)) out.push({ key: `a${m.id}`, sid, who: 'aanya', text: a, atts: later ? [] : made, connect: Array.isArray(m.connect) && m.connect.length ? m.connect : undefined });
     let o = String(m.outcome || '').trim();
     const failed = /^Task failed/i.test(o) || /interrupted before it finished/i.test(o);
     if (failed) o = "I couldn't finish that one. Tell me if you want me to try again.";
-    if (o && o !== a) out.push({ key: `o${m.id}`, sid, who: 'aanya', text: o, problem: failed });
+    if (o && o !== a) out.push({ key: `o${m.id}`, sid, who: 'aanya', text: o, problem: failed, atts: made });
     const open = ((m.tasks || []) as any[]).some((t) => !DONE.has(String(t.status)));
     if (open && !o && new Date(m.created_at || 0).getTime() > recent) maybe = true;
     if (m.interrupted) out.push({ key: `i${m.id}`, sid, who: 'aanya', text: "I didn't get to answer this one. Send it again and I will.", problem: true });

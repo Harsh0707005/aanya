@@ -38,14 +38,26 @@ def _search_memory(query: str, include_archived: bool = False) -> str:
     if not query:
         return "error: provide something to search for"
     hits = retrieval.retrieve(query, top_k=10, include_archived=bool(include_archived))
+    chats = _past_chats(query)
     if not hits:
-        return "No matching memories."
+        return chats or "No matching memories, and nothing about this in past chats."
     lines = [
         f"#{m['id']} ({m['type']}, confidence {float(m.get('confidence') or 0.7):.1f}"
         f"{', archived' if m.get('archived') else ''}): {m['content']}"
         for m in hits
     ]
-    return "\n".join(lines)
+    return "\n".join(lines) + (f"\n\n{chats}" if chats else "")
+
+
+def _past_chats(query: str) -> str:
+    rows = store.search_exchanges(query)
+    if not rows:
+        return ""
+    from .. import user_time
+
+    tz = user_time.tz()
+    return "FROM PAST CHATS (what was asked, and part of the answer then):\n" + "\n".join(
+        f"- {r['when'].astimezone(tz):%d %b %Y}: they asked \"{r['asked']}\". {r['snippet']}" for r in rows)
 
 
 def _forget(memory_id) -> str:
@@ -103,8 +115,9 @@ register(Tool(
 register(Tool(
     name="search_memory",
     description=(
-        "Search your own long-term memory and get matching facts back WITH their #ids. Use it to "
-        "check what you already know about something, or to find the id of a memory you need to "
+        "Search your own long-term memory and get matching facts back WITH their #ids, plus the parts of past "
+        "chats that talk about it. Use it whenever they refer to something from before (a plan, a name, a file, "
+        "\"what did we decide\"); search with the names and nouns. Also use it to check what you already know about something, or to find the id of a memory you need to "
         "update or forget. Returns the most relevant memories (hybrid semantic + keyword + entity "
         "search, reranked by recency/usage/confidence), each with its id, type, and confidence. "
         "Old, rarely-used memories are moved to a cold-storage tier and excluded by default — pass "

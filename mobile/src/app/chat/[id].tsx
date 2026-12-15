@@ -6,6 +6,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, FlatList, Platform, Pressable, View, type GestureResponderEvent } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Attachments } from '@/components/Attachments';
 import { Composer } from '@/components/Composer';
 import { Icon } from '@/components/Icon';
 import { AppLogo, ConnectCard } from '@/components/ConnectCard';
@@ -18,7 +19,7 @@ import { ChatSkeleton } from '@/components/Skeleton';
 import { Spark } from '@/components/Spark';
 import { T } from '@/components/ui';
 import { API_URL, api, authHeaders, plainError, type Upload } from '@/lib/api';
-import { fetchPage, imageIds, PAGE, seen, stillRunning, toMsgs, type Msg } from '@/lib/chatData';
+import { fetchPage, toAtts, PAGE, seen, stillRunning, toMsgs, type Msg } from '@/lib/chatData';
 import { parseConnectLine, parseUseLine, type AppUse, type ConnectRequest } from '@/lib/apps';
 import { splitSources } from '@/lib/sources';
 import { askStream } from '@/lib/stream';
@@ -44,23 +45,10 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   const box = useRef<any>(null);
   const hold = useCallback((e: GestureResponderEvent) => onMenu(item, e, box.current), [onMenu, item]);
   const { body, sources, tucked } = useMemo(() => (item.who === 'aanya' ? splitSources(item.text) : { body: item.text, sources: [], tucked: false }), [item.who, item.text]);
-  // One picture is shown large. Several sit side by side as a small grid, so a
-  // message with three photos does not fill the whole screen.
-  const count = (item.images || []).length;
-  const tile = count <= 1 ? 220 : count === 2 ? 130 : 84;
-  const images = (item.images || []).map((id) => (
-    <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} recyclingKey={id} style={{ width: tile, height: tile, borderRadius: count > 1 ? 14 : radius.md, backgroundColor: t.sunken }} />
-  ));
   if (item.who === 'you') {
     return (
       <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
-        {count ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end' }}>{images}</View> : null}
-        {(item.files || []).map((name, i) => (
-          <View key={`${name}${i}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: t.bubble, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, maxWidth: 260 }}>
-            <Icon name="file" color={t.ink2} size={18} weight={1.8} />
-            <T v="callout" numberOfLines={1} style={{ flexShrink: 1 }}>{name}</T>
-          </View>
-        ))}
+        {item.atts?.length ? <Attachments items={item.atts} mine /> : null}
         {item.text ? (
           <Pressable onLongPress={(e) => onMenu(item, e, box.current)} delayLongPress={280} accessibilityHint="Hold for copy, quote and edit">
             <View ref={box} collapsable={false} style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
@@ -76,7 +64,7 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
       <View ref={box} collapsable={false} accessibilityHint="Hold for copy and quote">
         <Markdown text={body} color={item.problem ? t.ink2 : undefined} onHold={hold} />
       </View>
-      {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{images}</View> : null}
+      {item.atts?.length ? <Attachments items={item.atts} /> : null}
       {(item.connect || []).map((req) => (
         <ConnectCard key={`${req.slug}|${req.account || ''}`} req={req} onConnected={onConnected} />
       ))}
@@ -271,8 +259,8 @@ export default function Chat() {
         setHead((h) => drop(h));
         setMsgs((m) => (head.some((x) => x.sid === editOf) ? [] : drop(m)));
       }
-      const sentNames = files.filter((f) => !String(f.content_type || '').startsWith('image/')).map((f) => f.filename);
-      const mine: Msg = { key: key(), who: 'you', text, fresh: true, files: sentNames.length ? sentNames : undefined };
+      const mine: Msg = { key: key(), who: 'you', text, fresh: true, atts: toAtts(files) };
+      files = files.map(({ uri: _local, ...rest }) => rest);   // the server has its own copy
       const replyKey = key();
       sending.current.set(replyKey, { mine: mine.key, text });
       setMsgs((m) => [...m, mine]);
@@ -333,7 +321,7 @@ export default function Chat() {
               const whole = String(e.answer || '');
               writer.flush(whole, () => {
                 partial = whole;
-                paint({ images: imageIds(e.attachments), connect: wants.length ? wants.slice() : undefined });
+                paint({ atts: toAtts(e.attachments), connect: wants.length ? wants.slice() : undefined });
               });
               const sent = sending.current.get(replyKey);
               if (sent) sent.answered = true;
@@ -347,7 +335,7 @@ export default function Chat() {
                 setBackground((n) => Math.max(0, n - 1));
                 const result = e.status === 'done' ? String(e.result || '').trim() : e.status === 'failed' ? "I couldn't finish that one. Tell me if you want me to try again." : '';
                 if (result) {
-                  setMsgs((m) => [...m, { key: key(), who: 'aanya', text: result, fresh: true, images: imageIds((e as any).attachments), problem: e.status === 'failed' }]);
+                  setMsgs((m) => [...m, { key: key(), who: 'aanya', text: result, fresh: true, atts: toAtts((e as any).attachments), problem: e.status === 'failed' }]);
                   Haptics.notificationAsync(e.status === 'done' ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Warning).catch(() => {});
                 }
                 loadQuestions(id);

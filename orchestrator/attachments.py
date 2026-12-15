@@ -17,7 +17,7 @@ from pathlib import Path
 from . import file_access
 
 _UPLOAD_ROOT = Path.home() / ".aanya" / "uploads"
-_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # a short phone video is easily 60 MB
 _MAX_TEXT_CHARS = 50_000
 
 # Rough extension → MIME when the client omits content_type.

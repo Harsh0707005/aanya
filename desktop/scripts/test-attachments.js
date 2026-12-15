@@ -80,10 +80,10 @@ function assertSizeFiltering() {
   assert.strictEqual(isStageableSize(1), true);
   assert.strictEqual(isOversized(UPLOAD_MAX_BYTES), false, 'exactly at the cap is allowed');
   assert.strictEqual(isOversized(UPLOAD_MAX_BYTES + 1), true, 'one byte over the cap is rejected');
-  assert.strictEqual(UPLOAD_MAX_BYTES, 25 * 1024 * 1024, 'cap must match orchestrator/attachments.py');
+  assert.strictEqual(UPLOAD_MAX_BYTES, 100 * 1024 * 1024, 'cap must match orchestrator/attachments.py');
   assert.ok(Array.isArray(ATTACH_FILE_EXTENSIONS) && ATTACH_FILE_EXTENSIONS.length > 10);
   assert.ok(ATTACH_FILE_EXTENSIONS.every((ext) => !ext.startsWith('.')), 'dialog filters take bare extensions');
-  pass('isStageableSize / isOversized: zero-byte and 25MB cap boundaries');
+  pass('isStageableSize / isOversized: zero-byte and 100MB cap boundaries');
 }
 
 function assertDescribeErrorBody() {

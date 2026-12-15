@@ -394,6 +394,7 @@ def _ensure_schema(conn) -> None:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_schema_sql())
             cur.execute(_VECTOR_SCHEMA)
+            cur.execute(f"CREATE INDEX IF NOT EXISTS exchanges_chat_fts ON exchanges USING gin (({_CHAT_TEXT}))")
             # Per-user scoping foundation (application-layer only — see
             # user_scope.py's module docstring; RLS is explicit future
             # hardening). Purely additive: a fresh column on every one of
@@ -467,6 +468,47 @@ def recent_work(limit: int = 6, within_hours: int = 24) -> list[dict]:
         rows.sort(key=lambda r: r[2], reverse=True)
         return [{"source": r[0], "query": r[1], "created_at": r[2]} for r in rows[:limit]]
     except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+# What a past chat is searched by. The index below is built on exactly this expression.
+_CHAT_TEXT = "to_tsvector('english', left(coalesce(query, ''), 4000) || ' ' || left(coalesce(response, ''), 8000))"
+
+
+def search_exchanges(query: str, limit: int = 5) -> list[dict]:
+    """Past messages (the person's own chats only) that talk about this, best
+    first: {when, asked, snippet, conversation_id}. Facts are distilled into
+    memories later and only some of them are, so "what did we plan for the
+    party?" asked in a new chat needs the chats themselves."""
+    words = [w for w in re.findall(r"[^\W_]{3,}", query or "", re.UNICODE)][:12]
+    if not words:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                WITH q AS (SELECT to_tsquery('english', %s) AS any_of)
+                SELECT created_at, query, conversation_id,
+                       ts_headline('english', left(coalesce(response, ''), 8000), q.any_of,
+                                   'MaxWords=55, MinWords=25, MaxFragments=2, StartSel="", StopSel=""'),
+                       ts_rank_cd({_CHAT_TEXT}, q.any_of) AS score
+                FROM exchanges, q
+                WHERE {_CHAT_TEXT} @@ q.any_of AND {scope_sql}
+                  AND (source IS NULL OR source NOT LIKE 'ephemeral%%')
+                ORDER BY score DESC, created_at DESC LIMIT %s
+                """,
+                (" | ".join(words), *scope_params, int(limit)),
+            )
+            return [{"when": r[0], "asked": " ".join(str(r[1] or "").split())[:160], "conversation_id": r[2],
+                     "snippet": " ".join(str(r[3] or "").split())[:520]} for r in cur.fetchall()]
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to search past chats: {exc}", file=sys.stderr)
         return []
     finally:
         conn.close()

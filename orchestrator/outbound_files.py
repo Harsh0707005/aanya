@@ -163,8 +163,23 @@ _MEDIA_PATH_RE = re.compile(
     r"(?<![\w/])((?:~|/)[^\s`'\"<>()\[\]{}|]+\.(?:" + "|".join(_MEDIA_EXTS) + r"))(?![\w])",
     re.IGNORECASE,
 )
+# On the shared server a finished document exists only in the person's folder
+# there, so one named in the final answer is attached as well: a path they can't
+# open is no delivery.
+_DOC_PATH_RE = re.compile(
+    r"(?<![\w/])((?:~|/)[^\s`'\"<>()\[\]{}|]+\.(?:pdf|xlsx?|csv|docx?|pptx?|zip|mp3|m4a|wav))(?![\w])", re.IGNORECASE)
 _MAX_AUTO_PER_RUN = 12
 _MTIME_SLACK_SECONDS = 5.0
+
+
+def _shared_workspace() -> Path | None:
+    """The person's own folder on the shared server, or None elsewhere."""
+    try:
+        from . import user_workspace
+
+        return user_workspace.root().resolve() if user_workspace.confined() else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def attach_media_paths(text: str, *, key: str | None = None) -> list[dict]:
@@ -179,7 +194,8 @@ def attach_media_paths(text: str, *, key: str | None = None) -> list[dict]:
     started = _STARTED.get(key)
     seen = _SEEN.setdefault(key, set())
     added: list[dict] = []
-    for raw in _MEDIA_PATH_RE.findall(text):
+    home = _shared_workspace()
+    for raw in _MEDIA_PATH_RE.findall(text) + (_DOC_PATH_RE.findall(text) if home else []):
         if len(seen) >= _MAX_AUTO_PER_RUN:
             break
         candidate = raw.rstrip(".,;:")
@@ -188,6 +204,8 @@ def attach_media_paths(text: str, *, key: str | None = None) -> list[dict]:
             if not path.is_file() or str(path) in seen:
                 continue
             if path.is_relative_to(outbound_dir().resolve()):
+                continue
+            if home and path.suffix.lower().lstrip(".") not in _MEDIA_EXTS and not path.is_relative_to(home):
                 continue
             if started is not None and path.stat().st_mtime < started - _MTIME_SLACK_SECONDS:
                 continue

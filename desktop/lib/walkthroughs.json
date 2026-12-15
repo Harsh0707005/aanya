@@ -437,7 +437,7 @@
         {
           "id": "attachments",
           "title": "attach a file to a message",
-          "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 25 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
+          "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 100 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
           "target": "#composer",
           "placement": "auto",
           "demo": "attachments"
@@ -490,7 +490,7 @@
         {
           "id": "attachments",
           "title": "attach a file to a message",
-          "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 25 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
+          "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 100 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
           "target": "#composer",
           "placement": "auto",
           "demo": "attachments"
