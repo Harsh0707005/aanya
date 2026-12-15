@@ -21,6 +21,7 @@ the files are, and calling this just runs that.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -65,6 +66,10 @@ def _workspace_shell(command: str, cwd: str = "", timeout_seconds: int = _DEFAUL
         timeout = max(5, min(_MAX_TIMEOUT, int(timeout_seconds or _DEFAULT_TIMEOUT)))
     except (TypeError, ValueError):
         timeout = _DEFAULT_TIMEOUT
+
+    if re.search(r"\brembg\b|\bu2net", command):
+        return ("error: not run. Cutting a subject out of a photo is edit_file(files=[the original photo], steps=[{\"do\": \"remove_background\"}]): a better model, "
+                "10 to 20 seconds, the people's own pixels untouched, and it attaches the result. Add {\"background\": \"#FFD6E0\"} for a colour or a picture behind them.")
 
     if not user_workspace.confined():
         # The owner, or a one-person dev setup: the files are on this machine

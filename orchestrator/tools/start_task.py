@@ -1,4 +1,5 @@
 import difflib
+import time
 import re
 
 from ..tasks import runner
@@ -84,6 +85,37 @@ def infer_kind(request: str, explicit: str | None = None) -> str:
     return "general"
 
 
+# One edit to one file is a single edit_file call (seconds); handed to a worker
+# it became a script and one to several minutes. The first hand-off of something
+# that looks like that is returned with a pointer; asking again goes through, so
+# nothing that truly needs a worker is ever stuck.
+_PLAIN_EDIT = re.compile(
+    r"^(?:please |can you |just )?(?:(?:remove|change|replace|swap|put|set|add|make|give|crop|resize|rotate|flip|compress|shrink|convert|trim|cut|mute|merge|combine|join|split|sign|watermark|caption|blur|redact|"
+    r"composite|place|square|enlarge|move|delete|extract|turn|overlay|brighten|sharpen|apply)\b.{0,90})"
+    r"\b(?:background|photo|image|picture|png|jpe?g|pdf|video|clip|reel|audio|song|slide|deck|docx?|word file|spreadsheet|xlsx|excel|sheet|logo|dp|cutout|gif|text|title|page|signature|portrait)s?\b", re.I | re.S)
+_NOT_PLAIN = re.compile(r"\b(build|create|design|research|website|web page|deploy|animate|animation|script|email|mail|send to|upload|download|every|all the|multiple|batch|folder|code|app|repo|find|look up|generate|rebuild|redesign|translate|summar)\w*\b", re.I)
+_bounced: dict[str, float] = {}
+
+
+def _instant_edit(title: str, request: str) -> str | None:
+    """Why this should be an edit_file call instead, or None."""
+    from .. import user_scope
+    from .registry import registered_names
+
+    if not _PLAIN_EDIT.search(title) or _NOT_PLAIN.search(title) or "edit_file" not in registered_names():
+        return None
+    now = time.time()
+    for key in [k for k, t in _bounced.items() if now - t > 600]:
+        _bounced.pop(key, None)
+    who, what = str(user_scope.effective_user_id()), _normalize(title)[:60]
+    key = f"{who}|{what}"
+    if any(k.split("|", 1)[0] == who and difflib.SequenceMatcher(None, what, k.split("|", 1)[1]).ratio() > 0.6 for k in _bounced):
+        return None                      # asked a second time: it has been considered
+    _bounced[key] = now
+    return ("error: not started. This looks like an edit edit_file does itself in seconds (remove_background keeps every pixel of the people; crop, text, "
+            "merge, trim, convert, replace_text...). Call edit_file now with the person's file and all the steps. Only if it truly can't do this, call start_task again.")
+
+
 def _start_task(title: str, request: str, replace_running: bool = False, kind: str | None = None) -> str:
     title = (title or "").strip()
     request = (request or "").strip()
@@ -126,6 +158,11 @@ def _start_task(title: str, request: str, replace_running: bool = False, kind: s
         # sat in the registry, and the only way out was restarting aanya.
         existing.cancel_event.set()
         replaced = f" Cancelled the earlier task {existing.id} first, as requested."
+
+    if existing is None:
+        instant = _instant_edit(title, request)
+        if instant:
+            return instant
 
     from .. import conversations as conv_store
 
