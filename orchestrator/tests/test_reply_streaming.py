@@ -143,3 +143,23 @@ def test_the_stream_endpoint_sends_the_reply_as_it_is_written(monkeypatch):
     assert kinds.index("reply_start") < kinds.index("reply_delta") < kinds.index("answer")
     assert "".join(e["text"] for e in events if e["type"] == "reply_delta") == "Hello there."
     assert next(e for e in events if e["type"] == "answer")["answer"] == "Hello there."
+
+
+def test_the_app_hears_which_file_is_being_written():
+    from types import SimpleNamespace as N
+
+    from orchestrator.providers import hints, openai_provider as op
+
+    def chunk(**d):
+        return N(model="m", usage=None, choices=[N(finish_reason=None, delta=N(content=None, tool_calls=[N(index=0, id="c1", function=N(**d))]))])
+
+    class Stream(list):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    parts = [chunk(name="make_file", arguments=""), chunk(name=None, arguments='{"filename": "Pitch'), chunk(name=None, arguments='_Deck.pptx", "content": "# A'),
+             chunk(name=None, arguments=' deck"}')]
+    client = N(chat=N(completions=N(create=lambda **k: Stream(parts))))
+    heard = []
+    op.stream_chat(client, "m", [], {}, hints.TextSink(heard.append), lambda *a: a)
+    assert heard == [{"type": "preparing", "text": "Writing Pitch_Deck.pptx"}]
+    assert ps.ReplyPreview(True).feed(heard[0]) == heard

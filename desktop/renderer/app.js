@@ -3801,6 +3801,13 @@
       return;
     }
 
+    // She has started writing a file: say which, since there is no text to show meanwhile.
+    if (event.type === 'preparing') {
+      const plain = asst && asst._thoughtsEl && asst._thoughtsEl._plain;
+      if (plain && !stream.answered && event.text) plain.textContent = `${event.text}…`;
+      return;
+    }
+
     // A helper finished a drawing: it takes the place of its marker and the
     // text held at that spot carries on.
     if (event.type === 'diagram') {

@@ -122,12 +122,13 @@ def _make_file(filename: str, content: str, path: str | None = None) -> str:
 
 
 # What a person should not be sent without a second look (a formula that gives an error).
+_SIZE: contextvars.ContextVar[str] = contextvars.ContextVar("make_file_size", default="")
 _PROBLEM: contextvars.ContextVar[str] = contextvars.ContextVar("make_file_problem", default="")
 
 
 def _note() -> str:
-    p = _PROBLEM.get()
-    return f" CHECK: {p}. Fix it and make the file again before you answer." if p else ""
+    p, size = _PROBLEM.get(), _SIZE.get()
+    return size + (f" CHECK: {p}. Fix it and make the file again before you answer." if p else "")
 
 
 def _write(dest: Path, content: str) -> bool:
@@ -135,6 +136,7 @@ def _write(dest: Path, content: str) -> bool:
     a non-empty file now exists. A PDF that can't be built falls back to .txt."""
     ext = dest.suffix.lower()
     _PROBLEM.set("")
+    _SIZE.set("")
     try:
         if ext in (".xlsx", ".docx", ".pptx"):
             from .. import docs_maker
@@ -148,6 +150,9 @@ def _write(dest: Path, content: str) -> bool:
 
             try:
                 if docs_maker.pdf(dest, content):
+                    pages = docs_maker.PAGES.pop(str(dest), 0)
+                    if pages:
+                        _SIZE.set(f" It is {pages} page{'s' if pages > 1 else ''} long.")
                     return True
             except Exception as exc:  # noqa: BLE001
                 _PROBLEM.set(f"the designed layout failed ({type(exc).__name__}), so this is a plain one")
@@ -226,14 +231,15 @@ register(Tool(
         ".xlsx = CSV text, each sheet starting with a line '## Sheet: Name'; a lone cell on a line is a title, a blank "
         "line starts a new table (its first row is the header), cells starting with = are live formulas (count rows from "
         "the top of the sheet, blank and title lines included), and money like ₹60,000, percents and dates become real "
-        "values; quote any cell that has a comma in it. "
+        "values; quote any text or money cell that has a comma in it, but write formulas bare: =IF(D4<0,\"Owes\",\"Gets back\"). "
         ".pptx = Markdown, one slide per '# Title' (the first is the cover: title plus a line or two); short bullets, a "
         "| table |, a chart as a ```chart bar (or line, pie) block of CSV rows with a header, and a last line 'Notes: ...' "
         "for the speaker. "
         ".docx and .pdf = Markdown (headings, lists, '- [ ]' checkboxes, tables, bold, quotes); a .pdf may instead be a "
         "complete HTML page with its own CSS when a special design is wanted. An optional first line 'accent: 1F7A6D' "
-        "sets the colour; pick one that suits the subject. All scripts and ₹ print correctly. "
-        "Also .txt, .md, .csv, .json, .html as they are. Use it when the user asks you to write something down, make "
+        "sets the colour; pick one that suits the subject. For a .pdf that must be one page add a line 'fit: 1 page'. All scripts and ₹ print correctly. "
+        "Also .txt, .md, .csv, .json, .html as they are. Short writing meant to be read or pasted (a message, an email, a letter, a poem, a few lines of code) goes in your "
+        "reply, not in a file, unless they asked for a file. Use it when the user asks you to write something down, make "
         "a note, or save/send a document or report. Pass `path` when the user names where it "
         "should go (a folder or a full file path) — it is written exactly there; otherwise it "
         "goes to ~/Documents/aanya/documents/. The tool returns the real path it wrote — give "

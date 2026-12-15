@@ -1460,7 +1460,7 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                         if scrub_for_caller:
                             event = public_surface.scrub_input_event(event)
                         return _sse(event)
-                    if kind in ("reply_start", "reply_delta", "diagram"):
+                    if kind in ("reply_start", "reply_delta", "diagram", "preparing"):
                         # The reply as it is being written (a preview; the
                         # "answer" event that follows is the reply itself).
                         return _sse(event)

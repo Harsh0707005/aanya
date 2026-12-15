@@ -98,3 +98,26 @@ def test_research_is_told_when_enough_is_enough():
     asked = [w2.check(call) for w2 in [effort.EffortWatch(effort.STANDARD, True)] for _ in range(26)]
     assert asked[:24] == [None] * 24 and asked[24].startswith("refused:")
     assert effort.EffortWatch(effort.STANDARD, True).check(other) is None
+
+
+def test_formulas_keep_their_commas_and_words(tmp_path):
+    from openpyxl import load_workbook
+
+    assert d._split('Asha,"₹14,000",=IF(C4<0,"Owes, pays","Gets back"),x') == ["Asha", "₹14,000", '=IF(C4<0,"Owes, pays","Gets back")', "x"]
+    assert d._split('"say ""hi""",,') == ['say "hi"', "", ""]
+    d.xlsx(tmp_path / "s.xlsx", 'Name,Paid,Status\nAsha,5,=IF(B2<0,"Owes","Gets back")\n')
+    ws = load_workbook(tmp_path / "s.xlsx").active
+    assert ws["C2"].value.startswith("=IF(") and ws["D2"].value is None
+
+
+def test_one_page_means_one_page(tmp_path):
+    text = "fit: 1 page\n# Plan 4 days\n" + "".join(f"## Day {n}\n" + "".join(f"- Exercise {k}: 3 x 12\n" for k in range(8)) for n in range(7))
+    try:
+        ok = d.pdf(tmp_path / "o.pdf", text)
+    except OSError:
+        ok = False
+    if not ok:
+        pytest.skip("needs pango")
+    from pypdf import PdfReader
+
+    assert len(PdfReader(tmp_path / "o.pdf").pages) == 1 and d.PAGES[str(tmp_path / "o.pdf")] == 1

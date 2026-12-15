@@ -593,7 +593,7 @@ class ReplyPreview:
         if kind == "reply_start":
             self._buf, self._seen, self._held = "", "", False
             return [event]
-        if kind == "diagram":
+        if kind in ("diagram", "preparing"):
             return [event]
         if kind != "reply_delta":
             return []

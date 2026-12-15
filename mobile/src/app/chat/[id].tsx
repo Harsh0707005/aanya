@@ -107,6 +107,7 @@ export default function Chat() {
   const [seconds, setSeconds] = useState(0);
   // The connected app she is in right now, shown with its logo while she works.
   const [using, setUsing] = useState<AppUse | null>(null);
+  const [making, setMaking] = useState(''); // "Writing Budget.xlsx", while she writes it
   // She moves on to other steps without saying so; drop the app after a while.
   useEffect(() => {
     if (!using) return;
@@ -316,11 +317,16 @@ export default function Chat() {
                 wants.push(req);
                 if (answered) paint({ connect: wants.slice() });
               }
+            } else if (e.type === 'preparing') {
+              setMaking(String((e as any).text || ''));
             } else if (e.type === 'reply_start') {
               partial = '';
               writer.begin();
             } else if (e.type === 'reply_delta') {
-              if (!partial) setUsing(null);
+              if (!partial) {
+                setUsing(null);
+                setMaking('');
+              }
               writer.push(e.text || '');
             } else if (e.type === 'answer') {
               answered = true;
@@ -372,6 +378,7 @@ export default function Chat() {
           setBusy(false);
           setBackground(0);
           setUsing(null);
+          setMaking('');
         }
         // Work from this or an earlier message may still be going after the
         // reply ends; if so the chat keeps waiting for it.
@@ -440,7 +447,7 @@ export default function Chat() {
                   </Animated.View>
                 ) : (
                   <T v="callout" tone="ink3">
-                    {waitingLine(seconds, !busy && (background > 0 || remote))}
+                    {(busy && making) || waitingLine(seconds, !busy && (background > 0 || remote))}
                   </T>
                 )}
               </Animated.View>

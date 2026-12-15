@@ -19,7 +19,6 @@ rendered with every outside reference refused.
 from __future__ import annotations
 
 import csv
-import io
 import re
 import shutil
 import subprocess
@@ -65,6 +64,43 @@ def _cell(raw: str):
     return v, None
 
 
+def _split(line: str) -> list[str]:
+    """One CSV row. A formula keeps its own commas and quotes
+    (=IF(B2<0,"Owes","Gets back")), which plain CSV would cut into pieces."""
+    out, i, n = [], 0, len(line)
+    while i <= n:
+        while i < n and line[i] == " ":
+            i += 1
+        if i < n and line[i] == '"':                       # "quoted, cell"
+            j, cell = i + 1, ""
+            while j < n:
+                if line[j] == '"':
+                    if line[j + 1: j + 2] == '"':
+                        cell, j = cell + '"', j + 2
+                        continue
+                    break
+                cell, j = cell + line[j], j + 1
+            k = line.find(",", j)
+            out.append(cell)
+            i = (k if k >= 0 else n) + 1
+            continue
+        depth, quoted, j, formula = 0, False, i, line[i: i + 1] == "="
+        while j < n:
+            c = line[j]
+            if formula and c == '"':
+                quoted = not quoted
+            elif formula and not quoted and c in "({":
+                depth += 1
+            elif formula and not quoted and c in ")}":
+                depth -= 1
+            elif c == "," and not quoted and depth <= 0:
+                break
+            j += 1
+        out.append(line[i:j].strip())
+        i = j + 1
+    return out
+
+
 def xlsx(dest: Path, text: str) -> str | None:
     """Write a workbook; returns a problem with its formulas, or None."""
     from openpyxl import Workbook
@@ -87,7 +123,7 @@ def xlsx(dest: Path, text: str) -> str | None:
     for title, lines in blocks:
         ws = wb.create_sheet(re.sub(r"[\[\]:*?/\\]", " ", title)[:31] or "Sheet")
         ws.sheet_view.showGridLines = False
-        rows = list(csv.reader(io.StringIO("\n".join(lines).strip("\n"))))
+        rows = [_split(ln) for ln in "\n".join(lines).strip("\n").split("\n")]
         header, widths, percent = True, {}, set()
         for r, row in enumerate(rows, 1):
             if not any(c.strip() for c in row):
@@ -116,7 +152,10 @@ def xlsx(dest: Path, text: str) -> str | None:
                 widths[c] = max(widths.get(c, 8), min(len(shown) + 3, 46)) if not heading else widths.get(c, 8)
                 cell.alignment = Alignment(vertical="center", wrap_text=len(raw) > 44,
                                            horizontal="right" if isinstance(cell.value, (int, float)) or raw.startswith("=") else None)
-                if heading:
+                if heading and r > 1 and len(raw) > 34:      # a remark under a table, not a title
+                    cell.font = Font(name="Calibri", italic=True, color="5B6673")
+                    cell.alignment = Alignment(wrap_text=False)
+                elif heading:
                     cell.font = Font(name="Calibri", bold=True, size=15, color=accent)
                     cell.alignment = Alignment(wrap_text=False)
                 elif header:
@@ -179,6 +218,7 @@ def _markdown_html(text: str) -> str:
     safe = re.sub(r"<(?=[a-zA-Z/!])", "&lt;", text)
     safe = re.sub(r"(?m)^(\s*)[-*]\s+\[( |x|X)\]\s+", lambda m: f"{m[1]}- {'☑' if m[2].strip() else '☐'} ", safe)
     safe = re.sub(r"(?m)([^\n])\n(\s*(?:[-*]|\d+\.)\s)", lambda m: m[0] if re.match(r"\s*(?:[-*]|\d+\.)\s", _line_of(safe, m.start())) else f"{m[1]}\n\n{m[2]}", safe)
+    safe = re.sub(r"(?m)^(?!\s*\|)(.*\S.*)\n(?=\s*\|.*\|\s*\n\s*\|[\s:|-]+\|)", r"\1\n\n", safe)      # a table needs a blank line above it
     body = markdown.markdown(safe, extensions=["tables", "sane_lists", "fenced_code"])
     return body if body else f"<p>{_h.escape(text)}</p>"
 
@@ -189,9 +229,12 @@ def _line_of(text: str, pos: int) -> str:
     return text[start: end if end >= 0 else len(text)]
 
 
+PAGES: dict[str, int] = {}      # how long each PDF came out, for the caller to say
+
+
 _CSS = """
 @page { size: A4; margin: 17mm 17mm 16mm; @bottom-right { content: counter(page) " / " counter(pages); font: 8pt "Noto Sans"; color: #98a0ab } }
-body { font: 10.4pt/1.5 "Noto Sans", "Noto Sans Devanagari", "Noto Sans Tamil", "Noto Color Emoji", "Helvetica Neue", Arial, sans-serif; color: #1d232b }
+body { font: 10.4pt/1.5 "Noto Sans", "Noto Sans Devanagari", "Noto Sans Tamil", "Helvetica Neue", Arial, sans-serif; color: #1d232b }
 h1 { font-size: 21pt; line-height: 1.2; margin: 0 0 3mm; color: #ACC; letter-spacing: -.2pt }
 h2 { font-size: 13pt; margin: 6.5mm 0 2mm; color: #ACC; break-after: avoid }
 h3 { font-size: 11pt; margin: 4.5mm 0 1.2mm; break-after: avoid }
@@ -212,13 +255,19 @@ def _nothing_outside():
     return URLFetcher(allowed_protocols=("data",), allow_redirects=False)
 
 
+_FIT = re.compile(r"^\s*(?:fit|pages?)\s*:\s*(?:1|one)(?:\s*page)?\s*$", re.I | re.M)
+
+
 def pdf(dest: Path, text: str) -> bool:
-    """A designed PDF from Markdown, or from a full HTML page. False when the
+    """A designed PDF from Markdown, or from a full HTML page. A line "fit: 1 page"
+    tightens the type until it is one page. False when the
     renderer is not available here (the caller falls back to plain text)."""
     try:
         from weasyprint import HTML
     except Exception:  # noqa: BLE001 — needs system libraries (pango)
         return False
+    one = bool(_FIT.search(text[:400]))
+    text = _FIT.sub("", text, count=1) if one else text
     if re.match(r"\s*(<!doctype|<html)", text, re.I):
         page = text
     else:
@@ -228,7 +277,18 @@ def pdf(dest: Path, text: str) -> bool:
         body = re.sub(r"([☐☑])\s*", r'<span class="box">\1</span>', body)
         checks = body.count('class="box"')
         page = f"<meta charset=utf-8><style>{_CSS.replace('#ACC', '#' + accent).replace('COLS', '2' if checks > 14 else '1')}</style><body>{body}"
-    HTML(string=page, url_fetcher=_nothing_outside()).write_pdf(str(dest))
+    doc = HTML(string=page, url_fetcher=_nothing_outside()).render()
+    for scale, cols in ((0.94, 1), (0.88, 1), (0.86, 2), (0.79, 2), (0.72, 2), (0.66, 2)) if one else ():
+        if len(doc.pages) <= 1:
+            break
+        tight = (f"<style>@page {{ margin: {max(9, 17 * scale ** 2):.0f}mm {max(10, 17 * scale):.0f}mm }} "
+                 f"body {{ font-size: {10.4 * scale:.1f}pt; line-height: 1.38 }} h1 {{ font-size: {21 * scale:.0f}pt }} "
+                 f"h2 {{ font-size: {13 * scale:.1f}pt; margin: {6 * scale ** 2:.1f}mm 0 1.4mm }} table {{ font-size: {9.6 * scale:.1f}pt; margin: 1mm 0 2.5mm }} "
+                 f"th, td {{ padding: {1.5 * scale ** 2:.1f}mm 2mm }} li {{ margin: .4mm 0 }} p {{ margin-bottom: 1.6mm }}"
+                 + (" body { columns: 2; column-gap: 8mm } h1, h1 + p { column-span: all } ul.check { columns: 1 }" if cols == 2 else "") + "</style>")
+        doc = HTML(string=page + tight, url_fetcher=_nothing_outside()).render()
+    doc.write_pdf(str(dest))
+    PAGES[str(dest)] = len(doc.pages)
     return dest.is_file() and dest.stat().st_size > 0
 
 

@@ -119,6 +119,11 @@ def stream_chat(client, model: str, messages: list, kwargs: dict, sink, make_too
                         slot["name"] += tc.function.name
                     if tc.function.arguments:
                         slot["arguments"] += tc.function.arguments
+                        if slot["name"] == "make_file" and not slot.get("told") and len(slot["arguments"]) < 600:
+                            named = re.search(r'"filename"\s*:\s*"([^"\\]{1,80})"', slot["arguments"])
+                            if named and hasattr(sink, "preparing"):
+                                slot["told"] = True
+                                sink.preparing(named[1])
     tool_calls = []
     for i in sorted(calls):
         c = calls[i]
