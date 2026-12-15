@@ -428,3 +428,19 @@ def test_old_scripted_recipes_for_plain_edits_are_not_suggested():
     assert retrieval._outdated({"title": "Trim and caption a video clip", "steps": by_script})
     assert not retrieval._outdated({"title": "Remove background from a photo on the studio site", "steps": other})
     assert not retrieval._outdated({"title": "Deploy the bakery website", "steps": by_script})
+
+
+def test_a_slip_into_chinese_is_noticed():
+    from orchestrator import core
+
+    assert core._wrong_language("GIF 已做好，已附在回复中：前 3 秒，480×270，431 KB。", "now a gif of the first 3 seconds")
+    assert not core._wrong_language("你好！", "你好")
+    assert not core._wrong_language("It is 谢谢你们 (thank you all).", "how do you say thanks in chinese")
+    assert not core._wrong_language("Ho gaya, kal subah 7 baje.", "yaad dilana")
+
+
+def test_old_cutout_recipes_are_not_told_again():
+    from orchestrator.memory import retrieval
+
+    assert retrieval._OLD_HOW_TO.search("stack the ORIGINAL image RGB with rembg's alpha channel (only_mask=True)")
+    assert not retrieval._OLD_HOW_TO.search("When editing photos of people, the user requires faces and subject pixels to remain untouched.")

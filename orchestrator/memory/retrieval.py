@@ -571,6 +571,12 @@ def llm_filter(query: str, hits: list[dict], timeout_s: float = _RERANK_TIMEOUT_
     return [h for h in chosen if not (h["id"] in seen or seen.add(h["id"]))]
 
 
+# How-to notes about cutting subjects out of photos with scripts, learned before
+# edit_file could do it in one call. Followed today they turn 10 seconds into
+# minutes, so they are left out of what she is told (the rows stay as they are).
+_OLD_HOW_TO = re.compile(r"\brembg\b|\bu2net|\balpha[ _-]?matt|\bgrabcut\b|\bonly_mask\b|\bcut-?outs?\b.{0,80}\b(verify|alpha|mask|byte|composit)|\b(composit|alpha)\w*\b.{0,60}\bcut-?outs?\b", re.I | re.S)
+
+
 def relevant_memories(query: str, max_tokens: int | None = None, rerank: bool = True) -> str:
     """Formatted, token-budgeted block for the system prompt: relevant entity
     summaries (a cheap 'what is this thing'), the highest-scoring current
@@ -589,7 +595,8 @@ def relevant_memories(query: str, max_tokens: int | None = None, rerank: bool = 
     seed = store.resolve_entities(query)
     emb_thread.join(timeout=20)
     q_emb = emb_box.get("v")
-    hits = retrieve(query, q_emb=q_emb, seed_entities=seed)
+    hits = [h for h in retrieve(query, q_emb=q_emb, seed_entities=seed)
+            if not (h.get("type") == "feedback" and _OLD_HOW_TO.search(str(h.get("content") or "")))]
     # The episode lookup and the relevance filter are independent — run them
     # together so the filter's model call hides behind the episode query.
     import threading as _threading

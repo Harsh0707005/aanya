@@ -1833,6 +1833,18 @@ def _claims_unbacked_action(text: str) -> bool:
     return False
 
 
+_CJK = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+
+
+def _wrong_language(reply: str, asked: str) -> bool:
+    """The model slipped into Chinese (it does, about once in a thousand
+    replies) for someone who wrote nothing of the kind."""
+    letters = sum(1 for c in reply or "" if c.isalpha())
+    found = len(_CJK.findall(reply or ""))
+    return found >= 4 and found > 0.15 * max(1, letters) and not _CJK.search(asked or "") and not re.search(
+        r"chinese|japanese|korean|mandarin|kanji|translat", asked or "", re.I)
+
+
 def _judge_unbacked(text: str) -> bool:
     from .config import provider_for_role
     from .providers import hints
@@ -2485,6 +2497,7 @@ def _run_loop(
     looping = False
     empty_replies = 0
     unbacked_nudged = False
+    language_nudged = False
     providers_tried: list[str] = []
     failure_head = ""  # set when the run stops early for a reason other than the cap
     tools = None
@@ -2596,6 +2609,13 @@ def _run_loop(
             _status("note: web data read by hand — asking for a saved lookup before finishing")
             messages.append(Message(role="assistant", content=response.content or ""))
             messages.append(Message(role="user", content=_LookupNudge.NOTE))
+            continue
+
+        if (not response.tool_calls and not language_nudged and not _is_worker_source(source)
+                and _wrong_language(response.content or "", query)):
+            language_nudged = True
+            messages.append(Message(role="assistant", content=response.content or ""))
+            messages.append(Message(role="user", content="Write that same reply again in the language I have been using. Only the reply, nothing about this note."))
             continue
 
         if (not response.tool_calls and not action_records and not unbacked_nudged
