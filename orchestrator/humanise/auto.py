@@ -170,6 +170,8 @@ def _sweep_dashes(text: str) -> str:
             parts[i] = "\n".join(_sweep_line(ln, after_kept=(i > 0 and n == 0)) for n, ln in enumerate(lines))
         if "**" in parts[i]:
             parts[i] = _BOLD_LEADIN.sub(_debold, parts[i])
+            if len(parts) == 1:                # no code or links: a lone mark has no partner anywhere
+                parts[i] = "\n".join("".join(ln.rsplit("**", 1)) if ln.count("**") == 1 else ln for ln in parts[i].split("\n"))
     return "".join(p for p in parts if p is not None)
 
 

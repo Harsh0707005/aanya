@@ -149,3 +149,9 @@ def test_spans_of_days_months_and_times_stay_spans():
 
     assert auto.polish_reply("Open Mon \u2013 Fri, 9am \u2013 5pm") == "Open Mon-Fri, 9am-5pm"
     assert "Jan-Dec 2026" in auto.polish_reply("Table for Jan \u2013 Dec 2026")
+
+
+def test_a_bold_mark_with_no_partner_is_dropped():
+    from orchestrator.humanise import auto
+
+    assert auto.polish_reply("Best time: September.** Both are fine.\n\n**Yes**, go.") == "Best time: September. Both are fine.\n\n**Yes**, go."
