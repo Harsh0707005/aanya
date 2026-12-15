@@ -159,13 +159,18 @@ apt-get install -y --no-install-recommends \
 pip3 install --break-system-packages -q openpyxl python-docx python-pptx matplotlib pandas reportlab \
     weasyprint markdown pypdf pypdfium2 beautifulsoup4 qrcode onnxruntime numpy lxml || warn "document libraries were not installed"
 # Cutting people out of photos (edit_file remove_background): BiRefNet-lite, MIT licence.
-CUTOUT=/usr/share/aanya/models/cutout.onnx
-if [ ! -s "$CUTOUT" ]; then
-    mkdir -p "$(dirname "$CUTOUT")"
-    curl -fsSL -o "$CUTOUT.part" https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx \
-        && echo "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333  $CUTOUT.part" | sha256sum -c - \
-        && mv "$CUTOUT.part" "$CUTOUT" && chmod 644 "$CUTOUT" || warn "background removal model was not installed"
-fi
+# cutout-small (DIS/ISNet, Apache 2.0) stands in when memory is short.
+get_model() {  # name, sha256, url
+    local f="/usr/share/aanya/models/$1"
+    [ -s "$f" ] && return 0
+    mkdir -p "$(dirname "$f")"
+    curl -fsSL -o "$f.part" "$3" && echo "$2  $f.part" | sha256sum -c - && mv "$f.part" "$f" && chmod 644 "$f" \
+        || warn "background removal model $1 was not installed"
+}
+get_model cutout.onnx 5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333 \
+    https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx
+get_model cutout-small.onnx 60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a \
+    https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx
 log "System packages installed."
 
 # pgvector powers the indexed memory retrieval (a few ms per query instead of

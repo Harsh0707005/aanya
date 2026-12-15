@@ -126,3 +126,35 @@ def test_mistakes_say_what_can_be_done(home):
     assert "remove_background" in ef._edit_file(["p.png"], [{"do": "explode"}])
     assert "p.png" in ef._edit_file(["nope.png"], [{"do": "info"}])
     assert policy.classify(N(name="edit_file", runs_on="server")) == policy.PLATFORM
+
+
+@ffmpeg
+def test_a_song_listed_beside_the_video_is_used_not_edited(home):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:d=3:r=15", "-pix_fmt", "yuv420p", str(home / "files" / "v.mp4")], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=1", str(home / "files" / "s.mp3")], check=True)
+    out = ef._edit_file(["v.mp4", "s.mp3"], [{"do": "aspect", "aspect": "1:1"}, {"do": "add_audio"}])
+    assert "v.mp4" in out and "3.0s" in out, out
+    assert len(list((home / "out").iterdir())) == 1
+
+
+def test_a_name_sent_twice_means_the_newest(home):
+    import os
+
+    for n, (name, colour) in enumerate((("p.png", "red"), ("p-2.png", "blue"))):
+        Image.new("RGB", (40, 40), colour).save(home / "files" / name)
+        os.utime(home / "files" / name, (1000 + n, 1000 + n))
+    assert ef._find("p.png")[0].name == "p-2.png"
+    assert ef._find("files/p.png")[0].name == "p.png"
+
+
+def test_a_second_edit_replaces_the_first_on_the_reply(tmp_path, monkeypatch):
+    monkeypatch.setattr(outbound_files, "outbound_dir", lambda: tmp_path / "box")
+    token = outbound_files._current_key.set("t-run")
+    try:
+        (tmp_path / "a.pdf").write_bytes(b"one")
+        outbound_files.save_outbound(str(tmp_path / "a.pdf"))
+        outbound_files.withdraw([str(tmp_path / "a.pdf")])
+        assert outbound_files.pending("t-run") == []
+    finally:
+        outbound_files._current_key.reset(token)
+        outbound_files._FILES.pop("t-run", None); outbound_files._SEEN.pop("t-run", None)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -24,8 +25,10 @@ from .registry import register
 _WORKER = Path(__file__).resolve().parent.parent / "file_edit" / "worker.py"
 _TIMEOUT = 285
 _AT_ONCE = threading.BoundedSemaphore(3)     # video work is heavy; the rest wait their turn
-_ONE_CUTOUT = threading.BoundedSemaphore(1)  # background removal needs over 2 GB of memory while it runs
-_MEMORY_MB = 3072
+# The careful cutout (hair, ears, jewellery) needs 6.8 GB for a few seconds, so
+# one at a time and only when that much is free; otherwise a light one is used.
+_ONE_CUTOUT = threading.BoundedSemaphore(1)
+_CUTOUT_FREE_MB, _CUTOUT_MB, _MEMORY_MB = 9500, 7600, 3072
 _FILE_KEYS = ("image", "audio", "background")
 
 
@@ -36,6 +39,9 @@ def _find(raw: str) -> tuple[Path | None, str | None]:
     if path is not None and not problem and path.is_file():
         return path, None
     name = os.path.basename(raw)
+    # A name sent twice is kept as name-2.pdf: the newest one is the one they mean.
+    stem, ext = os.path.splitext(user_workspace.safe_filename(name))
+    again = re.compile(re.escape(stem) + r"-\d{1,3}" + re.escape(ext))
     spots = [user_workspace.subdir("files"), user_workspace.subdir("out")]
     if not user_workspace.confined():
         from .. import attachments
@@ -44,7 +50,7 @@ def _find(raw: str) -> tuple[Path | None, str | None]:
     found = []
     for folder in spots:
         try:
-            found += [f for f in folder.iterdir() if f.is_file() and (f.name == name or f.name.endswith("_" + name) and len(f.name) == len(name) + 33
+            found += [f for f in folder.iterdir() if f.is_file() and (f.name == name or again.fullmatch(f.name) or f.name.endswith("_" + name) and len(f.name) == len(name) + 33
                       or f.name == user_workspace.safe_filename(name))]
         except OSError:
             continue
@@ -86,6 +92,11 @@ def _edit_file(files, steps, name: str | None = None) -> str:
                 return problem or f"error: no file {v}"
             s[key] = str(p)
         clean.append(s)
+    cutout = any("background" in str(s["do"]) or "cutout" in str(s["do"]) for s in clean)
+    careful = cutout and _free_mb() >= _CUTOUT_FREE_MB
+    if cutout and not careful:
+        for s in clean:
+            s.setdefault("light", True)
     out = user_workspace.subdir("out")
     job = json.dumps({"files": paths, "steps": clean, "out": str(out), "name": name or ""})
     confined = user_workspace.confined()
@@ -93,16 +104,23 @@ def _edit_file(files, steps, name: str | None = None) -> str:
     argv, env, problem = agent_sandbox.prepare("shell", [python, "-", job], str(out))
     if problem:
         return "error: files can't be edited on this server right now (its sandbox is not available)"
-    cutout = any("background" in str(s["do"]) or "cutout" in str(s["do"]) for s in clean)
     with _AT_ONCE, (_ONE_CUTOUT if cutout else contextlib.nullcontext()):
-        result = _run(argv, env)
+        result = _run(argv, env, _CUTOUT_MB if careful else _MEMORY_MB)
     if result.get("error"):
         return f"error: {result['error']}"
-    return _report(result)
+    return _report(result, paths)
 
 
-def _run(argv, env) -> dict:
-    allowance = agent_cgroup.Allowance("edit", mb=_MEMORY_MB if agent_cgroup.enabled() else None)
+def _free_mb() -> int:
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            return next(int(ln.split()[1]) // 1024 for ln in fh if ln.startswith("MemAvailable"))
+    except (OSError, StopIteration, ValueError):
+        return 1 << 20          # not Linux: the owner's own computer, which manages memory itself
+
+
+def _run(argv, env, memory_mb: int = _MEMORY_MB) -> dict:
+    allowance = agent_cgroup.Allowance("edit", mb=memory_mb if agent_cgroup.enabled() else None)
     try:
         proc = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
                                 start_new_session=True, preexec_fn=allowance.preexec_fn())
@@ -134,12 +152,14 @@ def _run(argv, env) -> dict:
         return {"error": "the file is too big to edit here" if memory else f"the editor stopped: {(err or '').strip()[-300:]}"}
 
 
-def _report(result: dict) -> str:
+def _report(result: dict, sources: list[str]) -> str:
     made, notes, text = result.get("files") or [], result.get("notes") or [], result.get("text") or ""
     lines = []
     if made:
         from .. import outbound_files
 
+        # An edit of something already attached in this reply replaces it: one finished file, not each stage.
+        outbound_files.withdraw([f for f in sources if f not in made])
         sent = []
         for f in made[:12]:
             try:

@@ -2,6 +2,19 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.75": {
+      "date": "2026-12-16",
+      "kind": "feature",
+      "notes": [
+        "ask for changes to a file and get it back in seconds: new words in a pdf, letter or slide, a cell in a sheet, merge, split, sign, compress, convert",
+        "pictures too: crop, add text, remove the background without touching faces, or make a new picture from a description",
+        "videos too: trim, make vertical, add words or a song, compress",
+        "word, excel and powerpoint files you send are read properly, with exact totals",
+        "files up to 100 MB can be attached",
+        "while she makes a file you see its name instead of a blank wait"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.72": {
       "date": "2026-12-13",
       "kind": "feature",

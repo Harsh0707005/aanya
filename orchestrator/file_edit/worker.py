@@ -1104,7 +1104,7 @@ def img_collage(files, s):
     return save_image(out, files[0])
 
 
-MODEL_PATHS = ("/usr/share/aanya/models/cutout.onnx", str(Path.home() / ".aanya/models/cutout.onnx"))
+MODELS = (Path("/usr/share/aanya/models"), Path.home() / ".aanya/models")
 
 
 def img_cutout(p, s):
@@ -1112,21 +1112,25 @@ def img_cutout(p, s):
     import numpy as np
     from PIL import Image, ImageOps
 
-    path = next((m for m in MODEL_PATHS if os.path.exists(m)), None)
+    order = ["cutout-small.onnx", "cutout.onnx"] if s.get("light") else ["cutout.onnx", "cutout-small.onnx"]
+    path = next((d / n for n in order for d in MODELS if (d / n).exists()), None)
     if not path:
         raise Oops("background removal is not installed here")
+    small = path.name == "cutout-small.onnx"
+    if small:
+        NOTES.append("done with the quicker cutout because the server is busy: loose hair and small jewellery may be clipped. Look at it, and if they care about the edges run it once more in a few minutes")
     import onnxruntime as ort
 
     opt = ort.SessionOptions()
     opt.intra_op_num_threads = min(4, os.cpu_count() or 2)
     opt.enable_cpu_mem_arena = False
-    sess = ort.InferenceSession(path, opt, providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(str(path), opt, providers=["CPUExecutionProvider"])
     im = open_image(p).convert("RGB")
     node = sess.get_inputs()[0]
     side = node.shape[2] if isinstance(node.shape[2], int) else 1024
     x = np.asarray(im.resize((side, side), Image.LANCZOS), dtype=np.float32) / 255
-    x = ((x - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]).astype(np.float32).transpose(2, 0, 1)[None]
-    y = sess.run(None, {node.name: x})[-1 if "biref" in path else 0].squeeze()
+    x = (x - 0.5 if small else (x - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]).astype(np.float32).transpose(2, 0, 1)[None]
+    y = sess.run(None, {node.name: x})[0].squeeze()
     if y.min() < 0 or y.max() > 1:
         y = 1 / (1 + np.exp(-y))
     y = (y - y.min()) / max(1e-6, y.max() - y.min())
@@ -1639,9 +1643,20 @@ def apply(files, s):
     else:
         fn = None
     out = []
+    # A song or logo listed in `files` without being named in the step is the one meant.
+    for key, k in (("audio", "audio"), ("image", "image")):
+        if do in {"audio": ("add_audio",), "image": ("add_image", "overlay")}[key] and not s.get(key):
+            spare = [f for f in BASE_FILES[1:] if kind(f) == k]
+            if spare:
+                s[key] = spare[0]
     # A helper file (a logo, a song) listed beside the main one is used by a step, not edited by it.
     used = {str(extra(s, k)) for k in ("image", "audio", "background") if s.get(k) and (k != "background" or Path(str(s[k])).is_file() or str(s[k]).isdigit())}
     main = [f for f in files if str(f) not in used] or files
+    # Files this step means nothing to (a song beside a video being cropped) are left out of it.
+    if fn is None:
+        if any(kind(f) == "video" for f in main):
+            main = [f for f in main if kind(f) != "audio"]
+        main = [f for f in main if do in ONE.get(kind(f), {})] or main
     for f in main:
         use = fn or ONE.get(kind(f), {}).get(do)
         if use is None:

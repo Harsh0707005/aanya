@@ -94,6 +94,22 @@ class OutboundFileError(ValueError):
     pass
 
 
+def withdraw(paths: list[str]) -> None:
+    """Take files attached earlier in this run off the reply (an edited version replaces them)."""
+    key = _current_key.get()
+    if key is None:
+        return
+    for path in paths:
+        try:
+            src = os.stat(path)
+            for meta in list(_FILES.get(key, [])):
+                stored = resolve(meta["id"])
+                if stored and os.path.samestat(src, stored.stat()):
+                    _FILES[key].remove(meta)
+        except (OSError, ValueError):
+            continue
+
+
 def save_outbound(src_path: str, filename: str | None = None) -> dict:
     """Copy a real file on disk into the outbound store. Raises
     OutboundFileError with a message safe to hand straight back to the LLM
