@@ -12,7 +12,7 @@ How it differs from the ``browser_*`` tools:
   - these run on the server side (``runs_on="server"``), so they work from the
     phone and when no computer is connected, and every user may use them.
 
-One Chrome serves everyone: up to three runs at once, each with its own tab(s), and a total tab cap (six). When a run
+One Chrome serves everyone, one person's run at a time (a lease). When a run
 finishes, or its lease runs out, the browser is wiped (cookies, cache, tabs) so
 nothing one person looked at is visible to the next.
 
@@ -40,7 +40,7 @@ _OUTPUT_DIR = Path.home() / ".aanya" / "server_browser"
 # Not offered here: they reach for files on the machine running the brain.
 _LEFT_OUT = frozenset({"browser_file_upload", "browser_drop", "browser_take_screenshot"})
 
-_MAX_TABS = int(os.environ.get("AANYA_SERVER_BROWSER_MAX_TABS", "6") or 6)  # open tabs at once, all runs together
+_MAX_TABS = int(os.environ.get("AANYA_SERVER_BROWSER_MAX_TABS", "4") or 4)  # open tabs at once
 _LEASE_SECONDS = 90.0      # a run that goes quiet this long loses the browser
 _WAIT_SECONDS = 60.0       # how long another run waits for it before giving up
 
@@ -96,102 +96,42 @@ def _clear_site_data(ws_url: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Several runs at once, each with its own tab(s)
+# One run at a time
 # ---------------------------------------------------------------------------
 
-_MAX_RUNS = int(os.environ.get("AANYA_SERVER_BROWSER_MAX_RUNS", "3") or 3)   # people using it at once
-
-
-def _new_server() -> "mcp_client.MCPServer":
-    """One Playwright server per run, so each run has its own current tab."""
-    from . import browser_mcp
-
-    _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    return mcp_client.MCPServer(
-        name="playwright-server",
-        command="npx",
-        args=[
-            "-y", f"{browser_mcp.PACKAGE}@{browser_mcp.PINNED_VERSION}",
-            "--cdp-endpoint", endpoint(),
-            "--image-responses", "omit",
-            "--output-dir", str(_OUTPUT_DIR),
-            "--timeout-action", "15000",
-            "--timeout-navigation", "45000",
-        ],
-    )
-
-
 class _Lease:
-    """Up to _MAX_RUNS runs share the browser, each with its own Playwright
-    server (so its own current tab). A run that goes quiet loses its place; the
-    browser is wiped only when the last run leaves."""
-
     def __init__(self) -> None:
         self._cond = threading.Condition()
-        self._slots: dict[str, list] = {}   # owner -> [last_used, server]
+        self._owner: str | None = None
+        self._last = 0.0
 
     def acquire(self, owner: str, wait: float = _WAIT_SECONDS, lease: float = _LEASE_SECONDS) -> bool:
         deadline = time.monotonic() + wait
-        expired: list = []
-        first = False
         with self._cond:
             while True:
                 now = time.monotonic()
-                if owner in self._slots:
-                    self._slots[owner][0] = now
+                if self._owner == owner:
+                    self._last = now
                     return True
-                for k in [k for k, v in self._slots.items() if now - v[0] > lease]:
-                    expired.append(self._slots.pop(k)[1])
-                if len(self._slots) < _MAX_RUNS:
-                    first = not self._slots
-                    self._slots[owner] = [now, None]
+                if self._owner is None or now - self._last > lease:
+                    stale = self._owner is not None
+                    self._owner, self._last = owner, now
                     break
                 left = deadline - now
                 if left <= 0:
-                    break
+                    return False
                 self._cond.wait(min(left, 2.0))
-            got = owner in self._slots
-        for srv in expired:
-            _stop(srv)
-        if got and first:
-            reset_browser()          # nobody else is using it: start clean
-        return got
-
-    def server(self, owner: str):
-        with self._cond:
-            slot = self._slots.get(owner)
-            if slot is None:
-                return None
-            if slot[1] is None:
-                slot[1] = _new_server()
-                slot[2:] = [True]      # needs its own tab before the first action
-            return slot[1]
-
-    def needs_own_tab(self, owner: str) -> bool:
-        with self._cond:
-            slot = self._slots.get(owner)
-            if slot and len(slot) > 2 and slot[2]:
-                slot[2] = False
-                return True
-            return False
+        # A new person: start from a clean browser (also when a quiet run's
+        # lease was taken over). Done outside the lock so waiters are not held.
+        reset_browser()
+        return True
 
     def release(self, owner: str) -> None:
         with self._cond:
-            slot = self._slots.pop(owner, None)
-            empty = not self._slots
-            self._cond.notify_all()
-        if slot is not None:
-            _stop(slot[1])
-        if empty and slot is not None:
-            reset_browser()          # the last one out wipes tabs, cookies, cache
-
-
-def _stop(srv) -> None:
-    try:
-        if srv is not None:
-            srv.stop()
-    except Exception:
-        pass
+            if self._owner == owner:
+                self._owner = None
+                self._cond.notify_all()
+        reset_browser()
 
 
 _LEASE = _Lease()
@@ -209,6 +149,36 @@ def _owner() -> str:
     return f"thread-{threading.get_ident()}"
 
 
+# ---------------------------------------------------------------------------
+# The tools
+# ---------------------------------------------------------------------------
+
+_SERVER: mcp_client.MCPServer | None = None
+_SERVER_LOCK = threading.Lock()
+
+
+def _server() -> mcp_client.MCPServer:
+    global _SERVER
+    with _SERVER_LOCK:
+        if _SERVER is None:
+            from . import browser_mcp
+
+            _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            _SERVER = mcp_client.MCPServer(
+                name="playwright-server",
+                command="npx",
+                args=[
+                    "-y", f"{browser_mcp.PACKAGE}@{browser_mcp.PINNED_VERSION}",
+                    "--cdp-endpoint", endpoint(),
+                    "--image-responses", "omit",
+                    "--output-dir", str(_OUTPUT_DIR),
+                    "--timeout-action", "15000",
+                    "--timeout-navigation", "45000",
+                ],
+            )
+        return _SERVER
+
+
 def open_tabs() -> int:
     try:
         return len([t for t in json.loads(_http("/json/list")) if t.get("type") == "page"])
@@ -224,7 +194,7 @@ def tab_limit_message() -> str:
 
 
 BUSY = (
-    "error: the shared browser is full (other requests are using it). Try again in a "
+    "error: the shared browser is busy with another request right now. Try again in a "
     "minute, or answer without it."
 )
 
@@ -241,15 +211,7 @@ def _make_handler(original: str):
         if original == "browser_tabs" and arguments.get("action") == "new" and open_tabs() >= _MAX_TABS:
             return tab_limit_message()
         try:
-            srv = _LEASE.server(who)
-            if srv is None:
-                return BUSY
-            if _LEASE.needs_own_tab(who):
-                # Every run works in its own tab, never one another run is using.
-                if open_tabs() >= _MAX_TABS:
-                    return tab_limit_message()
-                srv.call("browser_tabs", {"action": "new"})
-            outcome = srv.call(original, arguments)
+            outcome = _server().call(original, arguments)
         except mcp_client.MCPServerError as exc:
             return f"error: the shared browser is unavailable: {exc}"
         return browser_mcp.decorate_result(original, arguments, outcome.text, outcome.is_error)
