@@ -324,7 +324,7 @@ async function testWiring() {
   assert.ok(res.ok && res.payload.images[0].label === 'full-screen');
 
   // A media wire tool the Windows impl lacks is refused, not crashed.
-  res = await link.executeCall({ id: 'b1', tool: 'browser_read_file', args: { path: 'x' } }, { ...deps, capabilities: [...caps, 'family:browser'] });
+  res = await link.executeCall({ id: 'b1', tool: 'browser_read_file', args: { path: 'x' } }, { ...deps, mediaImpl: { ...mediaImpl, browser_read_file: undefined }, capabilities: [...caps, 'family:browser'] });
   assert.ok(!res.ok && /not supported/.test(res.error));
   pass('wiring: local_tool(desktop_control) → Windows impl; screen_capture via helper; missing media tool refused cleanly');
 }
