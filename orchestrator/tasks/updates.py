@@ -5,8 +5,9 @@ status?" or "why is it taking so long?". A background task's activity log is
 there the whole time, but it reads like "using run_shell..."; nobody was told,
 in words, what had been done and what was left.
 
-While a task runs, a timer wakes at AANYA_TASK_UPDATE_FIRST (150 s) and then
-every AANYA_TASK_UPDATE_EVERY (300 s). When there is something new to say it
+While a task runs, a timer wakes at AANYA_TASK_UPDATE_FIRST (35 s) and then
+every AANYA_TASK_UPDATE_EVERY (60 s). Listeners that send a message (WhatsApp)
+hear one only every few minutes; the apps show each in place of the last. When there is something new to say it
 asks the cheap model for one or two plain sentences from the task's recent
 steps, stores them on the task (`Task.update`), and tells whoever is waiting:
 
@@ -46,6 +47,7 @@ Rules:
 
 _LISTENERS: list[Callable] = []
 _STEPS = 30
+_LISTENER_GAP = 290.0      # seconds between updates that arrive as a message
 _SKIP_PREFIXES = ("update:",)
 
 
@@ -131,6 +133,16 @@ def publish(task, text: str) -> None:
         ws_hub.broadcast_task_update(task, text)
     except Exception:
         pass
+    try:      # the phone has no socket: it hears this on the stream of the message that started the work
+        from .. import activity
+
+        activity.publish({"type": "task_update", "task_id": task.id, "text": text}, task_id=task.id)
+    except Exception:
+        pass
+    told = getattr(task, "_listeners_told", None)
+    if task.elapsed_seconds() < _LISTENER_GAP / 2 or (told and time.time() - told < _LISTENER_GAP):
+        return
+    task._listeners_told = time.time()
     for fn in list(_LISTENERS):
         try:
             fn(task, text)
@@ -168,8 +180,8 @@ def watch(task) -> Callable[[], None]:
         return stop.set
 
     def loop() -> None:
-        wait = _seconds("AANYA_TASK_UPDATE_FIRST", 150)
-        every = _seconds("AANYA_TASK_UPDATE_EVERY", 300)
+        wait = _seconds("AANYA_TASK_UPDATE_FIRST", 35)
+        every = _seconds("AANYA_TASK_UPDATE_EVERY", 60)
         while not stop.wait(wait):
             if task.is_terminal():
                 return

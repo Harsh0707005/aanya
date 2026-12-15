@@ -178,6 +178,8 @@ class Task:
             ],
             "thoughts": thoughts,
             "update": (self.update or {}).get("text") if not self.is_terminal() else None,
+            # The step it is on, in plain words (now_line.py).
+            "now": getattr(self, "now", None) if not self.is_terminal() else None,
         }
 
 

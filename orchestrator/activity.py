@@ -269,6 +269,24 @@ def put_to_task_sessions(event: dict, task_id: str) -> None:
             pass
 
 
+def _remember_now(text: str, task_id: str | None) -> None:
+    """Keep a running helper's latest step in plain words on its record, for
+    someone who opens the chat after it started."""
+    try:
+        from . import now_line, ui
+
+        tid = task_id or (ui.current_label() or (None,))[0]
+        said = now_line.plain(text) if tid else ""
+        if said:
+            from .tasks import runner
+
+            task = runner.registry().get(tid)
+            if task is not None:
+                task.now = said
+    except Exception:
+        pass
+
+
 def publish_line(text: str, *, task_id: str | None = None) -> None:
     """Convenience: mirror one already-formatted status line.
 
@@ -278,6 +296,7 @@ def publish_line(text: str, *, task_id: str | None = None) -> None:
     """
     if not text:
         return
+    _remember_now(text, task_id)
     if not _sessions and not _ws_listening():
         return
     resolved = task_id

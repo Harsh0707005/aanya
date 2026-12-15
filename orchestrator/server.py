@@ -1444,11 +1444,16 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                         ):
                             return None
                         session.record_activity(event)
+                        from . import now_line
+
+                        said = now_line.plain(event.get("text"))
+                        if said:
+                            event = {**event, "plain": public_surface.guard_text(said) if scrub_for_caller else said}
                         if scrub_for_caller:
                             # Someone other than the owner: no model names,
                             # internal tool names, paths or raw output.
                             text = public_surface.scrub_line(event.get("text"))
-                            if not text:
+                            if not text and not said:
                                 return None
                             event = {**event, "text": text}
                         return _sse(event)
@@ -1460,7 +1465,7 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                         if scrub_for_caller:
                             event = public_surface.scrub_input_event(event)
                         return _sse(event)
-                    if kind in ("reply_start", "reply_delta", "diagram", "preparing"):
+                    if kind in ("reply_start", "reply_delta", "diagram", "preparing", "task_update"):
                         # The reply as it is being written (a preview; the
                         # "answer" event that follows is the reply itself).
                         return _sse(event)
