@@ -54,7 +54,7 @@ register(Tool(
         "is a single call. probe(url) shows where a page's data really comes from (embedded JSON, the endpoints its "
         "scripts call): look for that data source first, it is faster and steadier than reading the page's HTML. "
         "A recipe: request={method, url with {placeholders}, headers?, body?}; extract={format:'json', list:'a.b[*]', "
-        "fields:{out:'path.in.item'}} or {format:'regex', regex:[{name, pattern, group}]} or {format:'text'}; "
+        "fields:{out:'path.in.item'}} or {format:'embedded', marker:'regex just before a script\'s data', list, fields} (data a page ships inside its own script, e.g. __NEXT_DATA__ or AF_initDataCallback); or {format:'regex', regex:[{name, pattern, names:[...]}]} where names turns each match into an aligned row (price with ITS airline), e.g. over aria-labels; or {format:'text'}; "
         "params={placeholder:{description, required?, default?}}. Never put keys, tokens or cookies in a recipe."
     ),
     parameters={

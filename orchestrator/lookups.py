@@ -91,30 +91,87 @@ def _html_text(html: str) -> str:
     return re.sub(r"\s+", " ", _h.unescape(text)).strip()
 
 
+def _json_part(data, spec: dict, limit: int):
+    listing, fields = spec.get("list"), spec.get("fields") or {}
+    items = pick(data, listing) if listing else None
+    if items is not None:
+        if not isinstance(items, list):
+            items = [items]
+        out = [({k: pick(i, p) for k, p in fields.items()} if fields else i) for i in items[:limit]]
+        return {"count": len(items), "items": out}
+    if fields:
+        return {k: pick(data, p) for k, p in fields.items()}
+    return data
+
+
+def _balanced(text: str, start: int):
+    """The bracketed literal that begins at text[start] ('[' or '{'), or None."""
+    depth, quote, esc = 0, "", False
+    for i in range(start, len(text)):
+        c = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return None
+
+
+def _loose_json(text: str):
+    """JSON, or the near-JSON that pages embed (empty slots like [1,,2], trailing commas)."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        fixed = re.sub(r"'((?:[^'\\\\]|\\\\.)*)'", lambda m: json.dumps(m.group(1)), text)   # 'single quoted' strings
+        fixed = re.sub(r",(?=\s*[,\]])", ",null", fixed)
+        fixed = re.sub(r"\[(?=\s*,)", "[null", fixed)
+        fixed = re.sub(r",\s*([\]}])", r"\1", fixed)
+        return json.loads(fixed)
+
+
 def extract(raw: str, spec: dict):
     """Apply a recipe's ``extract`` to the response text."""
     fmt = (spec or {}).get("format", "json")
     limit = int((spec or {}).get("limit") or MAX_ITEMS)
     if fmt == "json":
-        data = json.loads(raw)
-        listing, fields = spec.get("list"), spec.get("fields") or {}
-        items = pick(data, listing) if listing else None
-        if items is not None:
-            if not isinstance(items, list):
-                items = [items]
-            out = [({k: pick(i, p) for k, p in fields.items()} if fields else i) for i in items[:limit]]
-            return {"count": len(items), "items": out}
-        if fields:
-            return {k: pick(data, p) for k, p in fields.items()}
-        return data
+        return _json_part(json.loads(raw), spec, limit)
+    if fmt == "embedded":
+        # Data a page ships inside its own script: find where it starts (marker),
+        # read the bracketed literal that follows, then pick from it like JSON.
+        m = re.search(spec["marker"], raw, re.S)
+        if not m:
+            raise ValueError("marker not found")
+        nxt = re.search(r"[\[{]", raw[m.end():])
+        if not nxt:
+            raise ValueError("no data after the marker")
+        literal = _balanced(raw, m.end() + nxt.start())
+        if literal is None:
+            raise ValueError("data after the marker was cut off")
+        return _json_part(_loose_json(literal), spec, limit)
     if fmt == "text":
         text = _html_text(raw) if "<" in raw[:2000] else raw
         return text[: int(spec.get("max_chars") or 4000)]
     if fmt == "regex":
         out = {}
         for r in spec.get("regex") or []:
-            found = [m.group(int(r.get("group", 1))) if m.groups() else m.group(0)
-                     for m in re.finditer(r["pattern"], raw, re.S)]
+            rx = re.compile(r["pattern"], re.S)
+            if r.get("names"):
+                # One row per match, with the groups named: rows stay aligned
+                # (price with ITS airline), unlike separate lists.
+                rows = [dict(zip(r["names"], m.groups())) for m in rx.finditer(raw)]
+                out[r.get("name") or "rows"] = rows[:limit]
+                continue
+            found = [m.group(int(r.get("group", 1))) if m.groups() else m.group(0) for m in rx.finditer(raw)]
             out[r.get("name") or "match"] = found[:limit] if r.get("all", True) else (found[0] if found else None)
         return out
     raise ValueError(f"unknown extract format: {fmt}")
@@ -142,8 +199,13 @@ def validate(recipe: dict) -> str | None:
             return (f"header {h!r} carries a login or key: a lookup holds no secrets. Use a "
                     "connected app for anything that needs an account.")
     ext = recipe.get("extract") or {"format": "json"}
-    if ext.get("format", "json") not in ("json", "text", "regex"):
-        return "extract.format must be json, text or regex"
+    if ext.get("format", "json") not in ("json", "text", "regex", "embedded"):
+        return "extract.format must be json, embedded, regex or text"
+    if ext.get("format") == "embedded":
+        try:
+            re.compile(ext["marker"])
+        except Exception as exc:
+            return f"embedded needs a marker regex: {exc}"
     if ext.get("format") == "regex":
         for r in ext.get("regex") or []:
             try:
@@ -256,20 +318,31 @@ def run(recipe: dict, params: dict | None = None, fresh: bool = False) -> dict:
             headers.setdefault("Content-Type", "application/json")
         else:
             data = _fill(str(body), values, False).encode()
-    try:
-        raw = net_guard.fetch_bytes(url, timeout=20, headers=headers, method=method, data=data).decode("utf-8", "replace")
-    except net_guard.Refused as exc:
-        return {"ok": False, "error": f"that address may not be fetched from here: {exc}"}
-    except urllib.error.HTTPError as exc:
-        return {"ok": False, "error": f"the site answered {exc.code}", "status": exc.code}
-    except Exception as exc:
-        return {"ok": False, "error": f"could not fetch: {str(exc)[:160]}"}
-    try:
-        out = extract(raw, recipe.get("extract") or {"format": "json"})
-    except Exception as exc:
-        return {"ok": False, "error": f"fetched, but could not read the answer ({str(exc)[:120]}): the page may have changed"}
-    if _empty(out):
-        return {"ok": False, "error": "fetched, but nothing matched: the site may have changed"}
+    out, problem = None, None
+    # Some sites answer one request in a few with a different page (a "verifying" page,
+    # a partial load). One plain retry covers that; it is the same request again, nothing more.
+    for attempt in range(2):
+        try:
+            raw = net_guard.fetch_bytes(url, timeout=20, headers=headers, method=method, data=data).decode("utf-8", "replace")
+        except net_guard.Refused as exc:
+            return {"ok": False, "error": f"that address may not be fetched from here: {exc}"}
+        except urllib.error.HTTPError as exc:
+            return {"ok": False, "error": f"the site answered {exc.code}", "status": exc.code}
+        except Exception as exc:
+            return {"ok": False, "error": f"could not fetch: {str(exc)[:160]}"}
+        try:
+            out = extract(raw, recipe.get("extract") or {"format": "json"})
+        except Exception as exc:
+            out, problem = None, f"fetched, but could not read the answer ({str(exc)[:120]}): the page may have changed"
+        else:
+            problem = None if not _empty(out) else (
+                "fetched, but nothing matched: the site may have changed, or it sent a verification page instead of results")
+        if problem is None:
+            break
+        if attempt == 0:
+            time.sleep(0.6)
+    if problem:
+        return {"ok": False, "error": problem}
     result = {"ok": True, "data": out}
     _cache_put(key, result, seconds)
     return {**result, "cached": False}

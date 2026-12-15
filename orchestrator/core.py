@@ -2041,40 +2041,74 @@ _SSM_CALLS_BEFORE_NUDGE = 3
 
 
 class _LookupNudge:
-    """A background run that read web data by hand (curl or a small script) and is
-    about to finish gets ONE reminder to save how it did it as a lookup, so the next
-    question of that kind is a single call. A rule far up a long prompt does not
-    change what a model does at the moment it finishes; a note right there does."""
+    """Two reminders for a background run, both aimed at the moment they matter.
 
-    _FETCH = re.compile(r"\b(curl|wget|urllib|requests\.|httpx)\b", re.I)
+    1. It read web data by hand (a fetch command, or several shell steps that produced
+       the answer) and is about to finish: ONE reminder to save how it did it as a
+       lookup, so the next question of that kind is a single call. A rule far up a
+       long prompt does not change what a model does as it finishes; a note there does.
+    2. A lookup already returned the data and it fetches the same thing again another
+       way "to double-check": ONE note to answer unless the figures contradict.
+    """
+
+    _FETCH = re.compile(r"\b(curl|wget|urllib|requests|httpx|fetch|scrape|\.py)\b", re.I)
+    _NOT_A_FETCH = re.compile(r"^\s*(git|pip|pip3|npm|brew|apt|apt-get|ssh|scp|ls|cat|rm|mkdir|echo|tar|unzip)\b", re.I)
+    _CODING = {"cursor_agent", "claude_code", "make_file", "workspace_shell", "create_tool"}
 
     def __init__(self):
         self.hand_fetches = 0
+        self.shell_ok = 0
+        self.coding = False
         self.used = False
+        self.have_data = False
         self.nudged = False
+        self.verify_sent = False
+        self.pending: str | None = None
 
     def note(self, call, result) -> None:
+        out = str(result or "")
+        if call.name in self._CODING:
+            self.coding = True
         if call.name == "lookup":
-            if str((call.arguments or {}).get("action") or "") in ("run", "run_many", "save"):
+            action = str((call.arguments or {}).get("action") or "")
+            if action in ("run", "run_many", "save"):
                 self.used = True
+            if action in ("run", "run_many") and '"ok": true' in out:
+                self.have_data = True
             return
-        if call.name not in ("run_shell", "terminal"):
+        if call.name not in ("run_shell", "terminal") or out.startswith(("error:", "refused:", "[exit code")):
             return
         cmd = str((call.arguments or {}).get("command") or "")
-        out = str(result or "")
-        if "http" in cmd and self._FETCH.search(cmd) and not out.startswith(("error:", "refused:", "[exit code")):
+        if self._NOT_A_FETCH.match(cmd):
+            return
+        self.shell_ok += 1
+        if ("http" in cmd and self._FETCH.search(cmd)) or ".py" in cmd:
             self.hand_fetches += 1
+        if self.have_data and not self.verify_sent:
+            self.verify_sent = True
+            self.pending = self.VERIFY
+
+    def take(self) -> str | None:
+        note, self.pending = self.pending, None
+        return note
 
     def due(self) -> bool:
-        return self.hand_fetches >= 1 and not self.used and not self.nudged
+        if self.used or self.nudged or self.coding:
+            return False
+        return self.hand_fetches >= 1 or self.shell_ok >= 2
 
     NOTE = (
-        "Before you finish: in this run you read web data by hand (curl or a small script). If it is the kind "
-        "of lookup that will come up again (a price, a feed, a status, a listing, a score), save how you did it "
-        "NOW with lookup(action='save', recipe=...), with whatever changes between questions as params. It is "
-        "one quick call and the next question of this kind becomes a single lookup. If you are unsure where the "
-        "data comes from, lookup(action='probe', url=...) shows the JSON behind a page. If this was truly "
-        "one-off, or reading it needed a browser, skip it. Then give your final answer."
+        "Before you finish: in this run you read data off the web by hand (a fetch command or a script). If it is "
+        "the kind of lookup that will come up again (a price, a feed, a status, a listing, a score, fares), save how "
+        "you did it NOW with lookup(action='save', recipe=...), with whatever changes between questions as params "
+        "(a route, a date, a symbol). It is one quick call, and the next question of this kind becomes a single "
+        "lookup. If you are unsure where the data comes from, lookup(action='probe', url=...) shows the JSON behind "
+        "a page; for a page that needs parsing use extract format 'regex' with names (aligned rows) or 'embedded'. "
+        "If this was truly one-off, or reading it needed a browser, skip it. Then give your final answer."
+    )
+    VERIFY = (
+        "A lookup already returned this data. Re-fetching it another way to double-check is rarely worth the "
+        "time: unless the figures contradict themselves, give your answer now."
     )
 
 
@@ -2678,6 +2712,10 @@ def _run_loop(
             _status(f"note: {effort_watch.calls} tool calls on a {effort_watch.level} request — nudging toward an answer")
             messages.append(Message(role="user", content=_effort_note))
         _session_note = remote_nudge.take()
+        _lk_note = lookup_nudge.take()
+        if _lk_note:
+            _status("note: the lookup already answered this — asking for the answer instead of a re-check")
+            messages.append(Message(role="user", content=_lk_note))
         _usage_note = usage_breaker.take()
         if _usage_note:
             _status("note: repeated malformed calls to one tool — showing its exact shape")

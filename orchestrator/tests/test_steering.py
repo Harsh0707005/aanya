@@ -292,3 +292,27 @@ def test_lookup_nudge_fires_once_after_a_hand_fetch_and_not_after_a_lookup():
     k.note(ToolCall(id="1", name="run_shell", arguments={"command": "curl https://x.test"}), "ok")
     k.note(ToolCall(id="2", name="lookup", arguments={"action": "save"}), "saved")
     assert not k.due()                                   # already saved one
+
+
+def test_lookup_nudge_covers_scripts_and_guards_a_recheck():
+    from orchestrator import core
+    from orchestrator.providers.base import ToolCall
+
+    def call(tool, **a):
+        return ToolCall(id="x", name=tool, arguments=a)
+
+    n = core._LookupNudge()
+    n.note(call("run_shell", command="cd /tmp && python3 /home/x/scripts/gflights.py DEL BOM"), "7706 IndiGo")
+    assert n.due()                                      # a script run counts as reading by hand
+    c = core._LookupNudge()
+    c.note(call("cursor_agent", prompt="build it"), "done")
+    c.note(call("run_shell", command="curl -s https://x.test"), "ok")
+    assert not c.due()                                  # coding work is not a lookup
+    s = core._LookupNudge()
+    s.note(call("run_shell", command="ls -la"), "x"); s.note(call("run_shell", command="git status"), "x")
+    assert not s.due()                                  # housekeeping is not a fetch
+    v = core._LookupNudge()
+    v.note(call("lookup", action="run", name="a"), '{"ok": true, "data": 1}')
+    assert v.take() is None
+    v.note(call("run_shell", command="curl -s https://x.test/again"), "same")
+    assert v.take() == core._LookupNudge.VERIFY and v.take() is None   # once only

@@ -168,3 +168,15 @@ def test_store_roundtrip_and_prompt_block(base):
         assert lookups.forget(name) and lookups.get(name) is None
     finally:
         lookups.forget(name)
+
+
+def test_regex_rows_stay_aligned_and_embedded_data_is_read(base):
+    page = recipe(base, request={"url": base + "/rows"}, params={}, extract={"format": "regex", "regex": [
+        {"name": "fares", "pattern": r'From (\d+) rupees\. (\w+) with ([^.]+)\.', "names": ["price", "stops", "airline"]}]})
+    out = lookups.extract('x From 7706 rupees. Nonstop with IndiGo. y From 8174 rupees. Nonstop with Air India. z', page["extract"])
+    assert out["fares"] == [{"price": "7706", "stops": "Nonstop", "airline": "IndiGo"},
+                            {"price": "8174", "stops": "Nonstop", "airline": "Air India"}]
+    blob = "AF_init({key: 'ds:1', data:[null,,[['6E','IndiGo'],[7706]],'a]b',],}); more"
+    got = lookups.extract(blob, {"format": "embedded", "marker": "data:", "list": "[2][*]", "fields": {"v": "[0]"}})
+    assert got["items"] == [{"v": "6E"}, {"v": 7706}]
+    assert lookups.validate(recipe(base, extract={"format": "embedded"})) is not None   # marker required
