@@ -99,6 +99,20 @@ export default function Chat() {
   const [seconds, setSeconds] = useState(0);
   // The connected app she is in right now, shown with its logo while she works.
   const [using, setUsing] = useState<AppUse | null>(null);
+  // What she is doing this moment, and the last thing she found or worked out.
+  const [now, setNow] = useState('');
+  const [found, setFound] = useState('');
+  const nowAt = useRef(0);
+  const nowTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Steps can come several a second; each stays long enough to be read.
+  const say = useCallback((text: string) => {
+    if (nowTimer.current) clearTimeout(nowTimer.current);
+    const wait = Math.max(0, nowAt.current + 1100 - Date.now());
+    nowTimer.current = setTimeout(() => {
+      nowAt.current = Date.now();
+      setNow(text);
+    }, wait);
+  }, []);
   const composer = useRef<ComposerHandle>(null);
   const [over, setOver] = useState(false); // a file is being dragged over the chat
   const [making, setMaking] = useState(''); // "Writing Budget.xlsx", while she writes it
@@ -183,7 +197,9 @@ export default function Chat() {
       // Right after a reply ends the server may still list that turn as being
       // written for a moment; only running helpers count then.
       const mineAnswered = sending.current.size > 0 && [...sending.current.values()].every((x) => x.answered);
-      setRemote(replyJustEnded || mineAnswered ? live === true : res.working || (live === null ? res.maybe : live));
+      setRemote(replyJustEnded || mineAnswered ? !!live?.on : res.working || (live === null ? res.maybe : live.on));
+      if (live?.now) say(live.now);
+      if (live?.found) setFound(live.found);
     } catch (e) {
       if (!quiet) setMsgs([{ key: 'err', who: 'aanya', text: plainError(e), problem: true }]);
     } finally {
@@ -218,7 +234,12 @@ export default function Chat() {
   }, []);
 
   useEffect(() => {
-    if (!busy && !background && !remote) return;
+    if (!busy && !background && !remote) {
+      if (nowTimer.current) clearTimeout(nowTimer.current);
+      setNow('');
+      setFound('');
+      return;
+    }
     setSeconds(0);
     const timer = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(timer);
@@ -304,6 +325,9 @@ export default function Chat() {
           { text, conversation_id: id!, attachments: files, ...(editOf !== undefined ? { edit_of: editOf } : {}) },
           (e) => {
             if (e.type === 'activity') {
+              const now = String((e as any).plain || '');
+              if (now && /(?:^|[→┃\s])note:/i.test(String((e as any).text || ''))) setFound(now);
+              else if (now) say(now);
               const use = parseUseLine(String((e as any).text || ''));
               if (use) setUsing((u) => (u && u.slug === use.slug && u.action === use.action ? u : use));
               const req = parseConnectLine(String((e as any).text || ''));
@@ -311,6 +335,8 @@ export default function Chat() {
                 wants.push(req);
                 if (answered) paint({ connect: wants.slice() });
               }
+            } else if (e.type === 'task_update') {
+              setFound(String((e as any).text || ''));
             } else if (e.type === 'preparing') {
               setMaking(String((e as any).text || ''));
             } else if (e.type === 'reply_start') {
@@ -429,6 +455,7 @@ export default function Chat() {
               <QuestionCard key={q.id} q={q} onDone={() => loadQuestions(cid)} />
             ))}
             {waiting ? (
+              <View style={{ gap: 6 }}>
               <Animated.View entering={FadeIn.duration(200)} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 }} accessibilityLiveRegion="polite">
                 <Spark size={26} live />
                 {using ? (
@@ -441,11 +468,20 @@ export default function Chat() {
                     </T>
                   </Animated.View>
                 ) : (
-                  <T v="callout" tone="ink3">
-                    {(busy && making) || waitingLine(seconds, !busy && (background > 0 || remote))}
+                  <Animated.View key={(busy && making) || now || 'wait'} entering={FadeIn.duration(220)} style={{ flexShrink: 1 }}>
+                  <T v="callout" tone="ink3" numberOfLines={2}>
+                    {(busy && making) || now || waitingLine(seconds, !busy && (background > 0 || remote))}
+                    {seconds >= 8 ? <T v="callout" tone="ink3" style={{ fontVariant: ['tabular-nums'], opacity: 0.6 }}>{`  ${seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}`}</T> : null}
                   </T>
+                  </Animated.View>
                 )}
               </Animated.View>
+              {found ? (
+                <Animated.View key={found} entering={FadeIn.duration(260)} style={{ paddingLeft: 36 }}>
+                  <T v="callout" tone="ink2" numberOfLines={4}>{found}</T>
+                </Animated.View>
+              ) : null}
+              </View>
             ) : null}
           </View>
         }

@@ -4,11 +4,11 @@ import { Image } from 'expo-image';
 import * as Sharing from 'expo-sharing';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { useState } from 'react';
-import { ActivityIndicator, Modal, Platform, StyleSheet, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
 import { API_URL, authHeaders } from '@/lib/api';
 import type { Att } from '@/lib/chatData';
 import { radius, useTheme } from '@/theme';
+import { FilePreview } from './FilePreview';
 import { Icon } from './Icon';
 import { Press, T } from './ui';
 
@@ -65,9 +65,11 @@ function useOpen(a: Att) {
 export function FileCard({ a }: { a: Att }) {
   const t = useTheme();
   const { busy, failed, open } = useOpen(a);
+  const [looking, setLooking] = useState(false);
   const [, label, tint] = KINDS.find(([re]) => re.test(a.name)) || [null, 'File', t.ink2];
   return (
-    <Press onPress={open} haptic="light" accessibilityRole="button" accessibilityLabel={`Open ${a.name}`}
+    <>
+    <Press onPress={() => setLooking(true)} haptic="light" accessibilityRole="button" accessibilityLabel={`Open ${a.name}`}
       style={{ flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: t.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: t.line, borderRadius: 16, paddingLeft: 12, paddingRight: 14, paddingVertical: 11, maxWidth: 340, alignSelf: 'flex-start' }}>
       <View style={{ width: 40, height: 40, borderRadius: 11, backgroundColor: `${tint}1f`, alignItems: 'center', justifyContent: 'center' }}>
         <Icon name="file" color={String(tint)} size={21} weight={1.9} />
@@ -78,6 +80,8 @@ export function FileCard({ a }: { a: Att }) {
       </View>
       {busy ? <ActivityIndicator size="small" color={t.ink3} /> : null}
     </Press>
+    {looking ? <FilePreview a={a} onClose={() => setLooking(false)} onShare={open} sharing={busy} /> : null}
+    </>
   );
 }
 
@@ -97,26 +101,9 @@ function Video({ a }: { a: Att }) {
   );
 }
 
-function Viewer({ list, at, onClose }: { list: Att[]; at: number; onClose: () => void }) {
-  const insets = useSafeAreaInsets();
-  const a = list[at];
+function Viewer({ a, onClose }: { a: Att; onClose: () => void }) {
   const { busy, open } = useOpen(a);
-  const pill = { height: 44, minWidth: 44, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.14)', alignItems: 'center', justifyContent: 'center' } as const;
-  return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
-      <View style={{ flex: 1, backgroundColor: 'rgba(8,9,12,0.96)', paddingTop: insets.top + 8, paddingBottom: insets.bottom + 14 }}>
-        <View style={{ flexDirection: 'row', justifyContent: 'flex-end', paddingHorizontal: 16 }}>
-          <Press onPress={onClose} accessibilityLabel="Close" style={pill}>
-            <Icon name="close" color="#fff" size={18} weight={2.4} />
-          </Press>
-        </View>
-        <Image source={source(a)} contentFit="contain" style={{ flex: 1, margin: 10 }} />
-        <Press haptic="light" onPress={open} accessibilityLabel="Save or share" style={[pill, { alignSelf: 'center', paddingHorizontal: 22 }]}>
-          <T v="heading" style={{ color: '#fff' }}>{busy ? 'One moment…' : 'Save or share'}</T>
-        </Press>
-      </View>
-    </Modal>
-  );
+  return <FilePreview a={a} onClose={onClose} onShare={open} sharing={busy} />;
 }
 
 // Everything attached to one message, yours or hers: pictures as a tidy grid
@@ -143,7 +130,7 @@ export function Attachments({ items, mine }: { items: Att[]; mine?: boolean }) {
       {files.map((a, i) => (
         <FileCard key={a.id + i} a={a} />
       ))}
-      {viewing !== null && images[viewing] ? <Viewer list={images} at={viewing} onClose={() => setViewing(null)} /> : null}
+      {viewing !== null && images[viewing] ? <Viewer a={images[viewing]} onClose={() => setViewing(null)} /> : null}
     </View>
   );
 }

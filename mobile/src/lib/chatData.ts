@@ -42,10 +42,13 @@ export function toAtts(list: any[] | null | undefined): Att[] {
 // conversation has not caught up (the app was closed mid-reply).
 // Returns null when the list could not be read, so the caller can tell
 // "nothing is running" from "don't know".
-export async function stillRunning(conversationId: string): Promise<boolean | null> {
+export type Running = { on: boolean; now?: string; found?: string };
+export async function stillRunning(conversationId: string): Promise<Running | null> {
   try {
     const res = await api('/tasks');
-    return ((res.tasks || []) as any[]).some((t) => String(t.conversation_id || '') === conversationId && (t.status === 'running' || t.status === 'queued'));
+    const mine = ((res.tasks || []) as any[]).filter((t) => String(t.conversation_id || '') === conversationId && (t.status === 'running' || t.status === 'queued'));
+    const t = mine.find((x) => x.now || x.update) || mine[0];
+    return { on: mine.length > 0, now: t?.now || undefined, found: t?.update || undefined };
   } catch {
     return null;
   }
