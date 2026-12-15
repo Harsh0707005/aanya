@@ -141,7 +141,8 @@ _THRESHOLDS = {
 }
 
 
-_DEEP_SEARCHES = (24, 40)
+_DEEP_SEARCHES = (20, 32)
+_SEARCH_CAP = {QUICK: 10, STANDARD: 24, DEEP: 44}
 
 
 class EffortWatch:
@@ -156,6 +157,7 @@ class EffortWatch:
         self.limits = _THRESHOLDS.get((level, worker)) or _DEEP_SEARCHES
         self.deep = level == DEEP
         self.calls = 0
+        self.searches = 0
         self.stage = 0
         self.pending: str | None = None
 
@@ -193,6 +195,18 @@ class EffortWatch:
                 "exhaustive job. Give your answer with what you have found so far, say plainly "
                 "what is still unknown, and offer to continue."
             )
+
+    def check(self, call) -> str | None:
+        """A search past any useful number is answered without running. The
+        notes above slowed a runaway (98 searches to 63) but did not end it."""
+        if getattr(call, "name", "") != "web_search" or not self.limits:
+            return None
+        self.searches += 1
+        cap = _SEARCH_CAP.get(self.level, 30)
+        if self.searches <= cap:
+            return None
+        return (f"refused: {cap} searches is the limit for one piece of work, and you have them all. Write the result now from "
+                "what you found, and say in a line what you could not confirm.")
 
     def take(self) -> str | None:
         note, self.pending = self.pending, None

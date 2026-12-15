@@ -800,7 +800,7 @@ def _everyday(action: str = "", place: str = "", places: list | None = None, day
         if action == "rates":
             from ._everyday_live import rates
 
-            return rates(_get_text, topic or symbol or kind, place)
+            return rates(topic or symbol or kind, place)
         if action == "flight_status":
             from ._everyday_live import flight_status
 

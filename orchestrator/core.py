@@ -2703,7 +2703,7 @@ def _run_loop(
         # Calls the hand-coding guard refuses are answered without running;
         # a turn containing one takes the serial path so each result lands in
         # order.
-        refusals = {i: m for i, m in ((i, guard.check(c) or plan_gate.check(c))
+        refusals = {i: m for i, m in ((i, guard.check(c) or plan_gate.check(c) or effort_watch.check(c))
                                       for i, c in enumerate(calls)) if m}
         _note_eval_turn(len(calls))
         if len(calls) > 1 and not refusals and all(tool_parallel_safe(c.name) for c in calls):

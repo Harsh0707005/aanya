@@ -94,4 +94,7 @@ def test_research_is_told_when_enough_is_enough():
         w.note(call)
         notes.append(w.take())
     hits = [i for i, n in enumerate(notes) if n]
-    assert hits == [23, 39] and "Stop searching" in notes[39]
+    assert hits == [19, 31] and "Stop searching" in notes[31]
+    asked = [w2.check(call) for w2 in [effort.EffortWatch(effort.STANDARD, True)] for _ in range(26)]
+    assert asked[:24] == [None] * 24 and asked[24].startswith("refused:")
+    assert effort.EffortWatch(effort.STANDARD, True).check(other) is None

@@ -136,7 +136,9 @@ def cricket(get, team: str = "", tz=None) -> str:
     if not rows:
         who = " and ".join(w.title() for w in words)
         return (f"No cricket match {'between ' + who if len(words) > 1 else 'with ' + who if who else ''} is live, just finished or about "
-                "to start. For the next fixture or an older result, search the web.").replace("  ", " ")
+                f"to start (today is {datetime.now(tz or timezone.utc):%d %B %Y}). If you search for their last or next match, most pages "
+                "are from earlier seasons: use a result only if its date is recent, and give the date; otherwise say no such "
+                "match is on now.").replace("  ", " ")
     rows.sort(key=lambda r: r[:2])
     return "Cricket now, just finished and coming up:\n" + "\n".join(r[2] for r in rows[:12])
 
@@ -215,10 +217,25 @@ _RATE_PAGES = {
     "petrol": ("petrol-price-in-{c}.html", "petrol-price.html"), "diesel": ("diesel-price-in-{c}.html", "diesel-price.html"),
     "lpg": ("lpg-price-in-{c}.html", "lpg-price.html"),
 }
-_RATE_LINE = re.compile(r"(?:Today's|The price of|The Domestic|The Commercial|In the last|Over the past)(?:[^.₹]|\.(?=\d)){3,140}?₹\s?[\d,]+(?:\.\d+)?(?:[^.]|\.(?=\d))*?(?:per (?:gram|kilogram|litre)|cylinder|compared to|₹\s?[\d,.]+)(?:[^.]|\.(?=\d))*\.")
+_RATE_LINE = re.compile(r"The Domestic[^₹]{3,120}₹\s?[\d,]+(?:\.\d+)?|(?:Today's|The price of|The Domestic|The Commercial|In the last|Over the past)(?:[^.₹]|\.(?=\d)){3,140}?₹\s?[\d,]+(?:\.\d+)?(?:[^.]|\.(?=\d))*?(?:per (?:gram|kilogram|litre)|cylinder|compared to|₹\s?[\d,.]+)(?:[^.]|\.(?=\d))*\.")
 
 
-def rates(get_text, what: str, city: str = "") -> str:
+_pages: dict[str, tuple[float, str]] = {}
+
+
+def _page(url: str, ttl: float) -> str:
+    hit = _pages.get(url)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    res = requests.get(url, headers=_UA, timeout=10)
+    res.raise_for_status()
+    if len(_pages) > 60:
+        _pages.clear()
+    _pages[url] = (time.time(), res.text)
+    return res.text
+
+
+def rates(what: str, city: str = "") -> str:
     """Today's price of gold, silver, petrol, diesel or cooking gas in an Indian city."""
     kind = next((k for k in _RATE_PAGES if k in (what or "").lower()), "lpg" if "gas" in (what or "").lower() else "")
     if not kind:
@@ -227,7 +244,7 @@ def rates(get_text, what: str, city: str = "") -> str:
     slug = {"bengaluru": "bangalore", "gurugram": "gurgaon", "new-delhi": "delhi", "prayagraj": "allahabad"}.get(slug, slug)
     for page in ([_RATE_PAGES[kind][0].format(c=slug)] if slug and slug != "india" else []) + [_RATE_PAGES[kind][1]]:
         try:
-            raw = get_text("https://www.goodreturns.in/" + page, ttl=1200)
+            raw = _page("https://www.goodreturns.in/" + page, 1200)
         except requests.RequestException:
             continue
         text = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", re.sub(r"(?s)<(script|style).*?</\1>", " ", raw))))
