@@ -1112,6 +1112,11 @@ def img_cutout(p, s):
     import numpy as np
     from PIL import Image, ImageOps
 
+    if str(s.get("background") or "").strip().lower() in ("transparent", "none", "clear", "no", "remove"):
+        s = {k: v for k, v in s.items() if k != "background"}
+    done = open_image(p)
+    if done.mode == "RGBA" and done.split()[3].getextrema()[0] < 8:      # already cut out: only the backdrop is new
+        return _finish_cutout(done, p, s)
     order = ["cutout-small.onnx", "cutout.onnx"] if s.get("light") else ["cutout.onnx", "cutout-small.onnx"]
     path = next((d / n for n in order for d in MODELS if (d / n).exists()), None)
     if not path:
@@ -1139,6 +1144,13 @@ def img_cutout(p, s):
         raise Oops("no clear subject was found in this picture")
     cut = im.convert("RGBA")
     cut.putalpha(mask)
+    return _finish_cutout(cut, p, s)
+
+
+def _finish_cutout(cut, p, s):
+    from PIL import Image, ImageOps
+
+    im = cut
     if s.get("background"):
         bg = s["background"]
         try:

@@ -158,3 +158,14 @@ def test_a_second_edit_replaces_the_first_on_the_reply(tmp_path, monkeypatch):
     finally:
         outbound_files._current_key.reset(token)
         outbound_files._FILES.pop("t-run", None); outbound_files._SEEN.pop("t-run", None)
+
+
+def test_a_photo_already_cut_out_just_gets_its_new_background(home):
+    im = Image.new("RGBA", (60, 60), (0, 0, 0, 0))
+    im.paste((200, 0, 0, 255), (20, 20, 40, 40))
+    im.save(home / "files" / "c.png")
+    out = ef._edit_file(["c.png"], [{"do": "remove_background", "background": "#FFD6E0"}])
+    assert out.startswith("Done"), out
+    made = Image.open(next((home / "out").glob("c.*"))).convert("RGB")
+    assert made.getpixel((2, 2)) == (255, 214, 224) and made.getpixel((30, 30)) == (200, 0, 0)
+    assert ef._edit_file(["c.png"], [{"do": "remove_background", "background": "transparent"}]).startswith("Done")
