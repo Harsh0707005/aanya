@@ -58,3 +58,9 @@ def test_everyone_may_use_it_and_it_shows_in_chat():
 def test_refusals_are_explained():
     assert "content rules" in mi._why(Exception("rejected by moderation system"))
     assert "not available" in mi._why(Exception("insufficient_quota"))
+
+
+def test_no_cap_by_default(service, monkeypatch):
+    monkeypatch.delenv("AANYA_IMAGES_PER_DAY", raising=False)
+    for _ in range(10):
+        assert "Made" in mi._make_image("a", count=4)

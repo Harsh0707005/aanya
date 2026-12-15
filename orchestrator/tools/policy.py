@@ -60,7 +60,7 @@ _PLATFORM = {
     # (user_workspace.confine inside each handler), attached via the per-user
     # outbound store
     "make_file", "read_file", "send_file",
-    # pictures: own folder, metered, capped per person per day (tools/make_image.py)
+    # pictures: own folder, metered (tools/make_image.py)
     "make_image",
     # direct edits: files resolved inside the caller's folder, the work runs in their sandbox
     "edit_file",

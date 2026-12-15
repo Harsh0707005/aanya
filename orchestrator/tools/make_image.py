@@ -29,10 +29,11 @@ _lock = threading.Lock()
 
 
 def _daily_cap() -> int:
+    """No cap unless AANYA_IMAGES_PER_DAY is set to one."""
     try:
-        return int(os.environ.get("AANYA_IMAGES_PER_DAY", "25"))
+        return int(os.environ.get("AANYA_IMAGES_PER_DAY", "0"))
     except ValueError:
-        return 25
+        return 0
 
 
 def _claim(count: int) -> str | None:
