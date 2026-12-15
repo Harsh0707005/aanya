@@ -106,6 +106,8 @@ export default function Chat() {
   const nowTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Steps can come several a second; each stays long enough to be read.
   const say = useCallback((text: string) => {
+    // Between steps she is always "thinking"; that must not wipe the step just shown.
+    if (text === 'Thinking it through' && nowAt.current && Date.now() - nowAt.current < 15000) return;
     if (nowTimer.current) clearTimeout(nowTimer.current);
     const wait = Math.max(0, nowAt.current + 1100 - Date.now());
     nowTimer.current = setTimeout(() => {
@@ -238,6 +240,7 @@ export default function Chat() {
       if (nowTimer.current) clearTimeout(nowTimer.current);
       setNow('');
       setFound('');
+      nowAt.current = 0;
       return;
     }
     setSeconds(0);
