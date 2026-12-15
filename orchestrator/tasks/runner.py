@@ -63,6 +63,48 @@ _MEDIA_WORDS_RE = re.compile(
 )
 
 
+
+# A quick errand that only READ something (a price, a feed, a status) gives the
+# reviewer nothing it can check: it sees a number and no way to verify it is live, so it
+# flags a correct answer and that sends the task back for a full re-check (measured:
+# +8 s to review, +18 s more when it flagged). Such tasks skip the review. Anything that
+# could have changed something (a write, a send, a coding agent, an unknown tool) is
+# still reviewed.
+_READ_TOOLS = frozenset({
+    "lookup", "everyday", "web_search", "read_file", "view_image", "search_memory", "search_knowledge",
+    "list_knowledge", "global_knowledge", "get_tool_schema", "task_note", "task_progress", "wait_for",
+})
+_SHELL_WRITES = re.compile(
+    r"(>|\btee\b|\brm\b|\bmv\b|\bcp\b|\bsed\s+-i|\bgit\s+(push|commit|reset|checkout)|\bkill\b|"
+    r"\bchmod\b|\bchown\b|\bdd\b|\bsudo\b|\bsystemctl\b|\binstall\b|-X\s*(POST|PUT|DELETE|PATCH)|"
+    r"--data|--form|\s-d\s|\s-F\s|\.post\(|\.put\(|\.delete\(|open\([^)]*['\"][wa]|\bsend\b|\bdelete\b)",
+    re.I,
+)
+
+
+def _is_read_only_errand(task: Task, source: str) -> bool:
+    if not str(task.request or "").lstrip().lower().startswith("depth: quick"):
+        return False
+    try:
+        from ..memory import store as _mem
+
+        rows = _mem.actions_for_source(source)
+    except Exception:
+        return False
+    if not rows:
+        return False
+    for r in rows:
+        name = r.get("tool_name") or ""
+        if name in _READ_TOOLS:
+            continue
+        if name in ("run_shell", "terminal"):
+            cmd = re.sub(r"\d?>\s*/dev/null|\d>&\d", "", str(r.get("args_preview") or ""))
+            if _SHELL_WRITES.search(cmd):
+                return False
+            continue
+        return False
+    return True
+
 def _is_media_task(task: Task, files: list) -> bool:
     for f in files or []:
         if str(f.get("content_type") or "").startswith(_MEDIA_TYPES) or _MEDIA_NAME_RE.search(str(f.get("filename") or "")):
@@ -1211,6 +1253,10 @@ def _run_task_body(
         elif _is_media_task(task, _worker_attachments(source, conversation_id)):
             # A video/image/deck deliverable can't be judged from its text —
             # skip review for those only.
+            _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
+            _persist(task, source)
+            _emit_terminal("done", task, source, conversation_id)
+        elif _is_read_only_errand(task, source):
             _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
             _persist(task, source)
             _emit_terminal("done", task, source, conversation_id)

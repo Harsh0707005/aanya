@@ -316,3 +316,37 @@ def test_lookup_nudge_covers_scripts_and_guards_a_recheck():
     assert v.take() is None
     v.note(call("run_shell", command="curl -s https://x.test/again"), "same")
     assert v.take() == core._LookupNudge.VERIFY and v.take() is None   # once only
+
+
+def test_manager_quick_calls_are_bounded(monkeypatch):
+    import time
+    from orchestrator import core
+    from orchestrator.providers.base import ToolCall
+
+    ran = []
+    monkeypatch.setattr(core, "execute", lambda name, args, cancel_event=None: (ran.append(name), "ok")[1])
+    call = lambda tool, **a: ToolCall(id="x", name=tool, arguments=a)  # noqa: E731
+    tok = core._quick_left.set([2])
+    try:
+        assert core._execute_call(call("everyday", action="weather")) == "ok"
+        assert core._execute_call(call("lookup", action="run", name="a")) == "ok"
+        assert "used this turn's quick calls" in core._execute_call(call("everyday", action="time"))
+        core._quick_left.get()[0] = 5
+        assert "background task" in core._execute_call(call("lookup", action="save"))   # not instant by nature
+        assert "background task" in core._execute_call(call("lookup", action="probe", url="x"))
+        monkeypatch.setattr(core, "_QUICK_SECONDS", 0.2)
+        monkeypatch.setattr(core, "execute", lambda *a, **k: time.sleep(1.5) or "late")
+        t0 = time.time()
+        assert "taking longer" in core._execute_call(call("everyday", action="news"))
+        assert time.time() - t0 < 1.0                                                    # the manager moved on
+    finally:
+        core._quick_left.reset(tok)
+    # outside a manager turn nothing is limited
+    monkeypatch.setattr(core, "execute", lambda *a, **k: "free")
+    assert core._execute_call(call("lookup", action="save")) == "free"
+
+
+def test_manager_is_offered_the_quick_tools_and_workers_never_inherit_the_limit():
+    from orchestrator import core
+    assert core.MANAGER_QUICK_TOOLS == {"lookup", "everyday"}
+    assert core._quick_left.get() is None

@@ -28,6 +28,15 @@ MANAGER_INLINE_TOOLS = {
     "remember", "search_memory", "update_memory", "forget",
     "site_note", "task_note",
 }
+# Instant one-call answers the manager may give itself instead of starting a worker
+# (a worker hand-off costs 8-10 s for something that takes about a second). Bounded so
+# the manager stays free: a few calls per turn, each cut off after a few seconds. They run
+# in the caller's own request, so nobody else's request waits on them.
+MANAGER_QUICK_TOOLS = {"lookup", "everyday"}
+_QUICK_CALLS_PER_TURN = 3
+_QUICK_SECONDS = 8.0
+_QUICK_LOOKUP_ACTIONS = {"run", "run_many"}
+_quick_left: contextvars.ContextVar = contextvars.ContextVar("manager_quick_left", default=None)
 from .tools import all_schemas, execute, load_tools
 from .tools.registry import families as tool_families
 from .tools.registry import media_output as tool_media_output
@@ -495,10 +504,42 @@ def _execute_call(call, cancel_event=None, excluded=None) -> str:
                 "Use the tools listed for you."
             )
         call.arguments = {**call.arguments, "tool_names": wanted}
+    left = _quick_left.get()
+    if left is not None and call.name in MANAGER_QUICK_TOOLS:
+        return _run_quick(call, cancel_event, left)
     from . import proc_guard
 
     with proc_guard.tool_scope():
         return execute(call.name, call.arguments, cancel_event=cancel_event)
+
+
+def _run_quick(call, cancel_event, left: list) -> str:
+    """An instant tool call made by the manager itself. Refused when it is not
+    instant by nature, when this turn's few quick calls are used, or when it runs
+    past _QUICK_SECONDS (the call then finishes on its own; the manager moves on)."""
+    if call.name == "lookup" and str((call.arguments or {}).get("action") or "") not in _QUICK_LOOKUP_ACTIONS:
+        return ("error: saving, probing or changing a lookup is work for a background task. Start one "
+                "(start_task) with the instruction; only running a saved lookup is quick enough to do here.")
+    if left[0] <= 0:
+        return ("error: you have used this turn's quick calls. If more is needed, put it in start_task "
+                "and tell the person it has started.")
+    left[0] -= 1
+    box: dict = {}
+
+    def work():
+        try:
+            box["out"] = execute(call.name, call.arguments, cancel_event=cancel_event)
+        except Exception as exc:  # noqa: BLE001
+            box["out"] = f"error: {str(exc)[:200]}"
+
+    ctx = contextvars.copy_context()
+    th = threading.Thread(target=ctx.run, args=(work,), daemon=True)
+    th.start()
+    th.join(_QUICK_SECONDS)
+    if th.is_alive():
+        return (f"error: that is taking longer than a quick answer allows (over {int(_QUICK_SECONDS)} s). "
+                "Start a background task for it (start_task) and tell the person it has started.")
+    return box.get("out", "error: no result")
 
 
 def _check_progress(
@@ -1241,6 +1282,7 @@ def run(
             excluded |= {
                 s["name"] for s in (all_schemas() or [])
                 if s["name"] not in MANAGER_INLINE_TOOLS and s["name"] not in MANAGER_ONLY_TOOLS
+                and s["name"] not in MANAGER_QUICK_TOOLS
             }
         except Exception:
             pass
@@ -1603,6 +1645,9 @@ def run(
     # reach this same function.
     conv_token = conv_store.set_current_id(conversation_id)
     busy_marker.enter()
+    # The manager's few instant calls (see MANAGER_QUICK_TOOLS). Set to None for everything
+    # else, so a worker started from a manager turn can never inherit the limit.
+    _quick_token = _quick_left.set([_QUICK_CALLS_PER_TURN] if manager else None)
     # A manager turn that starts background tasks keeps managing them: the
     # tasks join this mission and the supervisor checks in on them.
     from .tasks import supervisor as _supervisor
@@ -1637,6 +1682,7 @@ def run(
         busy_marker.leave()
         scratchpad.clear(scratch_key)
         scratchpad.set_current(None)
+        _quick_left.reset(_quick_token)
         outbound_files.clear(scratch_key)
         outbound_files.set_current(None)
         conv_store.reset_current_id(conv_token)

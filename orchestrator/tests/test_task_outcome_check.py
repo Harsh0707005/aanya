@@ -163,3 +163,27 @@ def test_adjudication_keeps_only_the_answer_written_to_the_person():
     assert final_answer_for_user(raw) == "Done. The tool is in your private repo: https://github.com/x/y (29 tests pass)."
     assert final_answer_for_user("**Final answer:** All built.") == "All built."
     assert final_answer_for_user("No marker, unchanged.") == "No marker, unchanged."
+
+
+def test_a_quick_read_only_errand_skips_the_review(monkeypatch):
+    from orchestrator.tasks import runner
+    from orchestrator.tasks.registry import Task
+
+    t = Task(id="t1", title="HN", request="Depth: quick\n\nGoal: report the top 3")
+    rows = lambda *r: monkeypatch.setattr("orchestrator.memory.store.actions_for_source", lambda s: list(r))  # noqa: E731
+    sh = lambda c: {"tool_name": "run_shell", "args_preview": c}  # noqa: E731
+    rows({"tool_name": "lookup", "args_preview": "action=run"}, sh("curl -s https://x.test/api 2>/dev/null | head -c 200"))
+    assert runner._is_read_only_errand(t, "task:t1:HN") is True
+    rows(sh("curl -s -X POST https://x.test/send"))
+    assert runner._is_read_only_errand(t, "task:t1:HN") is False        # a write
+    rows(sh("echo hi > /tmp/x"))
+    assert runner._is_read_only_errand(t, "task:t1:HN") is False
+    rows({"tool_name": "cursor_agent", "args_preview": "x"})
+    assert runner._is_read_only_errand(t, "task:t1:HN") is False        # a coding agent
+    rows({"tool_name": "composio_multi_execute_tool", "args_preview": "x"})
+    assert runner._is_read_only_errand(t, "task:t1:HN") is False        # an unknown tool is reviewed
+    rows()
+    assert runner._is_read_only_errand(t, "task:t1:HN") is False        # nothing logged: do not guess
+    t2 = Task(id="t2", title="x", request="Depth: standard\n\nGoal: ...")
+    rows({"tool_name": "lookup", "args_preview": "action=run"})
+    assert runner._is_read_only_errand(t2, "task:t2:x") is False         # only quick errands

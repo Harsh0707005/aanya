@@ -69,8 +69,14 @@ def review(request: str, result: str) -> tuple[str, str, str]:
             f"REQUEST GIVEN TO THE WORKER:\n{_clip(request)}\n\n"
             f"RESULT THE WORKER PRODUCED:\n{_clip(result)}\n\nReview it."
         )
-        with busy_marker.busy():
-            response = _cheap_provider().complete([Message(role="user", content=content)], system=system)
+        from ..providers import hints as _hints
+
+        _think = _hints.thinking.set("never")   # a short verdict: the silent thinking phase only adds seconds
+        try:
+            with busy_marker.busy():
+                response = _cheap_provider().complete([Message(role="user", content=content)], system=system)
+        finally:
+            _hints.thinking.reset(_think)
         text = (response.content or "").strip()
         if not text.upper().startswith("CONCERNS"):
             return "ok", "", ""
