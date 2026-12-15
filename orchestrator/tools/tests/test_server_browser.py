@@ -62,11 +62,3 @@ def test_a_quiet_run_loses_the_lease():
 def test_same_run_keeps_it_across_calls():
     assert sb._LEASE.acquire("run-a")
     assert sb._LEASE.acquire("run-a", wait=0.1)
-
-
-def test_new_tab_refused_at_the_cap(monkeypatch):
-    monkeypatch.setenv("AANYA_SERVER_BROWSER_CDP", "http://10.0.0.1:9300")
-    sb.mount()
-    monkeypatch.setattr(sb, "open_tabs", lambda: sb._MAX_TABS)
-    out = registry._REGISTRY["server_browser_tabs"].handler(action="new")
-    assert out.startswith("error:") and "Close one" in out

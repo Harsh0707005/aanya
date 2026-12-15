@@ -40,7 +40,6 @@ _OUTPUT_DIR = Path.home() / ".aanya" / "server_browser"
 # Not offered here: they reach for files on the machine running the brain.
 _LEFT_OUT = frozenset({"browser_file_upload", "browser_drop", "browser_take_screenshot"})
 
-_MAX_TABS = int(os.environ.get("AANYA_SERVER_BROWSER_MAX_TABS", "4") or 4)  # open tabs at once
 _LEASE_SECONDS = 90.0      # a run that goes quiet this long loses the browser
 _WAIT_SECONDS = 60.0       # how long another run waits for it before giving up
 
@@ -179,20 +178,6 @@ def _server() -> mcp_client.MCPServer:
         return _SERVER
 
 
-def open_tabs() -> int:
-    try:
-        return len([t for t in json.loads(_http("/json/list")) if t.get("type") == "page"])
-    except Exception:
-        return 0
-
-
-def tab_limit_message() -> str:
-    return (
-        f"error: {_MAX_TABS} tabs are already open, which is the most the shared browser allows. "
-        "Close one you are finished with (server_browser_tabs with action 'close'), then open the new one."
-    )
-
-
 BUSY = (
     "error: the shared browser is busy with another request right now. Try again in a "
     "minute, or answer without it."
@@ -208,8 +193,6 @@ def _make_handler(original: str):
             return BUSY
         from . import browser_mcp
 
-        if original == "browser_tabs" and arguments.get("action") == "new" and open_tabs() >= _MAX_TABS:
-            return tab_limit_message()
         try:
             outcome = _server().call(original, arguments)
         except mcp_client.MCPServerError as exc:
@@ -229,9 +212,7 @@ def _done(**_) -> str:
 _INTRO = (
     " This is aanya's OWN browser on the server, signed out: use it to look things up "
     "when a normal web search or fetch is not enough. It never has the user's accounts; "
-    "for their own logged-in sites use the browser_* tools on their computer instead. "
-    "Open extra tabs only when pages can be read side by side (at most a few at once), and close "
-    "every tab as soon as you are done with it."
+    "for their own logged-in sites use the browser_* tools on their computer instead."
 )
 
 
