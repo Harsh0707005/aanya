@@ -7,7 +7,8 @@ import { AppState, FlatList, Platform, Pressable, View, type GestureResponderEve
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Attachments } from '@/components/Attachments';
-import { Composer } from '@/components/Composer';
+import { Composer, type ComposerHandle } from '@/components/Composer';
+import { Intake } from '@/lib/intake';
 import { Icon } from '@/components/Icon';
 import { AppLogo, ConnectCard } from '@/components/ConnectCard';
 import { SourcesPill } from '@/components/Sources';
@@ -61,6 +62,9 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   }
   return (
     <Animated.View entering={enter} style={{ gap: space.md }}>
+      {item.re ? (
+        <T v="caption" tone="ink3" numberOfLines={1} style={{ marginBottom: -6 }}>On “{item.re}”</T>
+      ) : null}
       <View ref={box} collapsable={false} accessibilityHint="Hold for copy and quote">
         <Markdown text={body} color={item.problem ? t.ink2 : undefined} onHold={hold} />
       </View>
@@ -95,6 +99,8 @@ export default function Chat() {
   const [seconds, setSeconds] = useState(0);
   // The connected app she is in right now, shown with its logo while she works.
   const [using, setUsing] = useState<AppUse | null>(null);
+  const composer = useRef<ComposerHandle>(null);
+  const [over, setOver] = useState(false); // a file is being dragged over the chat
   const [making, setMaking] = useState(''); // "Writing Budget.xlsx", while she writes it
   // She moves on to other steps without saying so; drop the app after a while.
   useEffect(() => {
@@ -335,7 +341,7 @@ export default function Chat() {
                 setBackground((n) => Math.max(0, n - 1));
                 const result = e.status === 'done' ? String(e.result || '').trim() : e.status === 'failed' ? "I couldn't finish that one. Tell me if you want me to try again." : '';
                 if (result) {
-                  setMsgs((m) => [...m, { key: key(), who: 'aanya', text: result, fresh: true, atts: toAtts((e as any).attachments), problem: e.status === 'failed' }]);
+                  setMsgs((m) => [...m, { key: key(), who: 'aanya', text: result, fresh: true, re: m.slice(m.findIndex((x) => x.key === mine.key) + 1).some((x) => x.who === 'you') ? text : undefined, atts: toAtts((e as any).attachments), problem: e.status === 'failed' }]);
                   Haptics.notificationAsync(e.status === 'done' ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Warning).catch(() => {});
                 }
                 loadQuestions(id);
@@ -409,6 +415,7 @@ export default function Chat() {
 
   return (
     <KeyboardLift header style={{ backgroundColor: t.bg }}>
+      <Intake style={{ flex: 1 }} onFiles={(f) => composer.current?.add(f)} onLoading={(on) => composer.current?.busyWith(on)} onOver={setOver}>
       <FlatList
         inverted
         data={data}
@@ -468,8 +475,16 @@ export default function Chat() {
         ListFooterComponent={hasOlder ? <View style={{ alignItems: 'center', paddingVertical: space.md }}><Spark size={24} live /></View> : undefined}
       />
       <View style={{ paddingBottom: keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6 }}>
-        <Composer onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} />
+        <Composer handle={composer} onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} />
       </View>
+      {over ? (
+        <Animated.View entering={FadeIn.duration(140)} pointerEvents="none"
+          style={{ position: 'absolute', top: 8, left: 12, right: 12, bottom: 8, borderRadius: 24, borderWidth: 2, borderStyle: 'dashed', borderColor: t.ember, backgroundColor: t.bg + 'e6', alignItems: 'center', justifyContent: 'center', gap: space.sm }}>
+          <Icon name="file" color={t.ember} size={38} weight={1.6} />
+          <T v="heading">Drop it here</T>
+        </Animated.View>
+      ) : null}
+      </Intake>
       <MessageMenu
         at={menu?.at ?? null}
         actions={menu?.actions ?? []}

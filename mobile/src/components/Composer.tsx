@@ -1,25 +1,28 @@
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } from 'expo-audio';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
-import { File, Paths } from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { ActivityIndicator, Modal, Platform, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { plainError, uploadFile, type Upload } from '@/lib/api';
 import { EASE_OUT, radius, space, useTheme } from '@/theme';
 import { Icon } from './Icon';
+import { pastesFiles, readClipboard, type Incoming } from '@/lib/intake';
 import { liveSpeechAvailable, startLiveSpeech, type LiveSpeech } from '@/lib/speech';
 import { Press, T } from './ui';
 
-type Picked = { uri: string; name: string; type: string; size?: number; upload?: Upload; failed?: boolean };
+type Picked = { uri: string; name: string; type: string; size?: number; upload?: Upload; failed?: boolean; part?: number };
 const isImage = (p: Picked) => p.type.startsWith('image/');
 const sizeText = (n?: number) => (!n ? '' : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
+export type ComposerHandle = { add: (files: Incoming[]) => void; busyWith: (on: boolean) => void };
+
 export function Composer({
+  handle,
   onSend,
   busy,
   initial = '',
@@ -28,6 +31,8 @@ export function Composer({
   context,
   onClearContext,
 }: {
+  // Lets the screen hand over files dropped anywhere on it, or pasted in the box.
+  handle?: Ref<ComposerHandle>;
   // A message being quoted or edited, shown above the box until sent or cleared.
   context?: { kind: 'quote' | 'edit'; text: string } | null;
   onClearContext?: () => void;
@@ -66,6 +71,8 @@ export function Composer({
   // Never sent without something you attached: she would say she got nothing.
   const ready = (text.trim().length > 0 || files.some((f) => f.upload)) && !uploading && !broken && !busy;
 
+  useImperativeHandle(handle, () => ({ add, busyWith: (on) => setNote(on ? 'Bringing it in…' : '') }));
+
   // Whatever the source, an attachment is shown at once and uploaded behind it.
   function add(items: Picked[]) {
     if (!items.length) return;
@@ -77,7 +84,7 @@ export function Composer({
   // it says so on the item itself, and tapping it tries again.
   function upload(p: Picked, tries = 2) {
     setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, failed: false } : x)));
-    uploadFile(p.uri, p.name, p.type)
+    uploadFile(p.uri, p.name, p.type, '/upload', (part) => setFiles((f) => f.map((x) => (x.uri === p.uri && Math.round((x.part || 0) * 20) !== Math.round(part * 20) ? { ...x, part } : x))))
       .then((done) => {
         setNote('');
         setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, upload: { ...done, uri: p.uri }, failed: false } : x)));
@@ -99,23 +106,14 @@ export function Composer({
     if (!res.canceled) add(res.assets.map((a) => ({ uri: a.uri, name: a.name || 'file', type: a.mimeType || 'application/octet-stream', size: a.size })));
   }
 
-  // Whatever was copied in another app: a photo becomes an attachment, words
-  // go into the box. iOS shows its own "pasted from" notice.
+  // Whatever was copied anywhere: files and photos become attachments, words go
+  // into the box. iOS shows its own "pasted from" notice.
   async function paste() {
     try {
-      if (await Clipboard.hasImageAsync()) {
-        const img = await Clipboard.getImageAsync({ format: 'jpeg', jpegQuality: 0.9 });
-        const data = img?.data?.replace(/^data:image\/\w+;base64,/, '');
-        if (data) {
-          const file = new File(Paths.cache, `pasted-${Date.now()}.jpg`);
-          file.write(data, { encoding: 'base64' });
-          add([{ uri: file.uri, name: file.name, type: 'image/jpeg', size: file.size ?? undefined }]);
-          return;
-        }
-      }
-      const words = (await Clipboard.getStringAsync()).trim();
+      const { files: got, text: words } = await readClipboard();
+      if (got.length) return add(got);
       if (words) return setText((v) => (v ? `${v}${v.endsWith(' ') || v.endsWith('\n') ? '' : ' '}${words}` : words));
-      setNote('Nothing to paste. A copied file has to be added with Files.');
+      setNote(pastesFiles ? "There's nothing on the clipboard to paste." : "Expo Go can't read a copied file. Use Files here; the installed app can paste it.");
     } catch {
       setNote("Couldn't read the clipboard.");
     }
@@ -245,7 +243,7 @@ export function Composer({
                       <Icon name="file" color={t.ink2} size={22} weight={1.7} />
                       <View style={{ flexShrink: 1 }}>
                         <T v="caption" numberOfLines={1} style={{ fontWeight: '600', color: t.ink }}>{f.name}</T>
-                        <T v="caption" tone={f.failed ? 'danger' : 'ink3'}>{f.failed ? "Didn't upload. Retry" : f.upload ? sizeText(f.size) : 'Adding…'}</T>
+                        <T v="caption" tone={f.failed ? 'danger' : 'ink3'}>{f.failed ? "Didn't upload. Retry" : f.upload ? sizeText(f.size) : f.part ? `${Math.round(f.part * 100)}%` : 'Adding…'}</T>
                       </View>
                     </View>
                   )}

@@ -1,3 +1,4 @@
+import { File, UploadType } from 'expo-file-system';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
@@ -126,17 +127,44 @@ export async function api<T = any>(path: string, opts: Options = {}): Promise<T>
 
 export type Upload = { id: string; filename: string; content_type: string; size: number; path: string; uri?: string };
 
-export async function uploadFile(uri: string, name: string, type: string, path = '/upload'): Promise<any> {
-  const form = new FormData();
-  // React Native's FormData takes a {uri,name,type} part for a local file.
-  form.append('file', { uri, name, type } as any);
-  let res: Response;
+// Sent by the phone's own uploader, straight from the file. (The app's fetch
+// cannot put a file in a form: it threw before anything left the phone, which
+// read as "can't reach aanya" for every attachment.)
+export async function uploadFile(uri: string, name: string, type: string, path = '/upload', onProgress?: (part: number) => void): Promise<any> {
+  let status = 0;
+  let body = '';
   try {
-    res = await fetch(API_URL + path, { method: 'POST', headers: authHeaders(), body: form });
-  } catch {
+    if (Platform.OS === 'web') {
+      const form = new FormData();
+      form.append('file', await (await fetch(uri)).blob(), name);
+      form.append('name', name);
+      const res = await fetch(API_URL + path, { method: 'POST', headers: authHeaders(), body: form });
+      status = res.status;
+      body = await res.text();
+    } else {
+      const res = await new File(uri).upload(API_URL + path, {
+        httpMethod: 'POST',
+        uploadType: UploadType.MULTIPART,
+        fieldName: 'file',
+        mimeType: type,
+        headers: authHeaders(),
+        parameters: { name },
+        sessionType: 'foreground',
+        onProgress: (p) => p.totalBytes > 0 && onProgress?.(Math.min(1, p.bytesSent / p.totalBytes)),
+      });
+      status = res.status;
+      body = res.body;
+    }
+  } catch (e) {
+    console.warn('upload failed', String((e as any)?.message || e));
     throw new ApiError('unreachable', 0);
   }
-  const data = await res.json().catch(() => null);
-  if (!res.ok) throw new ApiError(res.status === 413 ? 'That file is too large to send.' : typeof data?.detail === 'string' ? data.detail : '', res.status);
+  let data: any = null;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    // an error page, not our answer
+  }
+  if (status < 200 || status >= 300) throw new ApiError(status === 413 ? 'That file is too large to send.' : typeof data?.detail === 'string' ? data.detail : '', status);
   return data;
 }

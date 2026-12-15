@@ -11,6 +11,7 @@ export type Msg = {
   who: 'you' | 'aanya';
   text: string;
   atts?: Att[];
+  re?: string; // the question this late result answers, when others were asked since
   fresh?: boolean; // arrived in this session: gets an entrance
   problem?: boolean;
   connect?: ConnectRequest[]; // apps she asked to have connected in this reply
@@ -56,7 +57,15 @@ export function toMsgs(messages: any[], processing: boolean) {
   let working = processing; // certain: a reply is being written right now
   let maybe = false; // a saved helper record that was never marked finished
   const recent = Date.now() - 3 * 3600 * 1000;
+  // A helper's result is shown where it came in, after anything said while it
+  // was being worked on, not back up beside the question that started it.
+  const late: { at: number; msg: Msg }[] = [];
+  const bringIn = (before: number) => {
+    late.sort((a, b) => a.at - b.at);
+    while (late.length && late[0].at <= before) out.push(late.shift()!.msg);
+  };
   for (const m of messages) {
+    bringIn(new Date(m.created_at || 0).getTime());
     const sid = typeof m.id === 'number' ? m.id : undefined;
     const q = String(m.query || '').trim();
     const sent = toAtts(m.user_attachments);
@@ -73,11 +82,18 @@ export function toMsgs(messages: any[], processing: boolean) {
     let o = String(m.outcome || '').trim();
     const failed = /^Task failed/i.test(o) || /interrupted before it finished/i.test(o);
     if (failed) o = "I couldn't finish that one. Tell me if you want me to try again.";
-    if (o && o !== a) out.push({ key: `o${m.id}`, sid, who: 'aanya', text: o, problem: failed, atts: made });
+    if (o && o !== a) {
+      const msg: Msg = { key: `o${m.id}`, sid, who: 'aanya', text: o, problem: failed, atts: made };
+      const at = m.outcome_at ? new Date(m.outcome_at).getTime() : 0;
+      const askedSince = messages.slice(messages.indexOf(m) + 1).some((x) => String(x.query || '').trim() && (x.pending || new Date(x.created_at || 0).getTime() < at));
+      if (at && askedSince) late.push({ at, msg: { ...msg, re: q || undefined } });
+      else out.push(msg);
+    }
     const open = ((m.tasks || []) as any[]).some((t) => !DONE.has(String(t.status)));
     if (open && !o && new Date(m.created_at || 0).getTime() > recent) maybe = true;
     if (m.interrupted) out.push({ key: `i${m.id}`, sid, who: 'aanya', text: "I didn't get to answer this one. Send it again and I will.", problem: true });
   }
+  bringIn(Infinity);
   return { out, working, maybe };
 }
 
