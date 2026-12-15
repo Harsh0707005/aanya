@@ -2040,6 +2040,44 @@ class _HandWorkGuard:
 _SSM_CALLS_BEFORE_NUDGE = 3
 
 
+class _LookupNudge:
+    """A background run that read web data by hand (curl or a small script) and is
+    about to finish gets ONE reminder to save how it did it as a lookup, so the next
+    question of that kind is a single call. A rule far up a long prompt does not
+    change what a model does at the moment it finishes; a note right there does."""
+
+    _FETCH = re.compile(r"\b(curl|wget|urllib|requests\.|httpx)\b", re.I)
+
+    def __init__(self):
+        self.hand_fetches = 0
+        self.used = False
+        self.nudged = False
+
+    def note(self, call, result) -> None:
+        if call.name == "lookup":
+            if str((call.arguments or {}).get("action") or "") in ("run", "run_many", "save"):
+                self.used = True
+            return
+        if call.name not in ("run_shell", "terminal"):
+            return
+        cmd = str((call.arguments or {}).get("command") or "")
+        out = str(result or "")
+        if "http" in cmd and self._FETCH.search(cmd) and not out.startswith(("error:", "refused:", "[exit code")):
+            self.hand_fetches += 1
+
+    def due(self) -> bool:
+        return self.hand_fetches >= 1 and not self.used and not self.nudged
+
+    NOTE = (
+        "Before you finish: in this run you read web data by hand (curl or a small script). If it is the kind "
+        "of lookup that will come up again (a price, a feed, a status, a listing, a score), save how you did it "
+        "NOW with lookup(action='save', recipe=...), with whatever changes between questions as params. It is "
+        "one quick call and the next question of this kind becomes a single lookup. If you are unsure where the "
+        "data comes from, lookup(action='probe', url=...) shows the JSON behind a page. If this was truly "
+        "one-off, or reading it needed a browser, skip it. Then give your final answer."
+    )
+
+
 class _RemoteSessionNudge:
     def __init__(self):
         self.calls: dict[str, int] = {}
@@ -2260,6 +2298,7 @@ def _run_loop(
     last_model = None
     guard = _HandWorkGuard(profile, worker=_is_worker_source(source))
     remote_nudge = _RemoteSessionNudge()
+    lookup_nudge = _LookupNudge()
     usage_breaker = _UsageErrorBreaker()
     plan_gate = _PlanGate(profile, worker=_is_worker_source(source))
     effort_watch = _effort.EffortWatch(effort_level, worker=_is_worker_source(source))
@@ -2381,6 +2420,14 @@ def _run_loop(
             )))
             continue
         empty_replies = 0
+
+        if (not response.tool_calls and _is_worker_source(source) and lookup_nudge.due()
+                and (response.content or "").strip()):
+            lookup_nudge.nudged = True
+            _status("note: web data read by hand — asking for a saved lookup before finishing")
+            messages.append(Message(role="assistant", content=response.content or ""))
+            messages.append(Message(role="user", content=_LookupNudge.NOTE))
+            continue
 
         if (not response.tool_calls and not action_records and not unbacked_nudged
                 and not _is_worker_source(source)
@@ -2531,11 +2578,13 @@ def _run_loop(
                 _duration_ms = int((time.monotonic() - _t0) * 1000)
                 guard.note(call)
                 remote_nudge.note(call)
+                lookup_nudge.note(call, result)
                 effort_watch.note(call)
             else:
                 result, _duration_ms = batch[_index]
                 guard.note(call)
                 remote_nudge.note(call)
+                lookup_nudge.note(call, result)
                 effort_watch.note(call)
             _rt = stage_log.current()
             if _rt is not None:

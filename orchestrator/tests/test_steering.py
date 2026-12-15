@@ -271,3 +271,24 @@ def test_provider_flag_pins_the_judgment_order(monkeypatch):
     assert os.environ["AANYA_JUDGMENT_ORDER"] == "deepseek" == os.environ["AANYA_EVAL_PROVIDER"]
     with pytest.raises(SystemExit):
         runner._use_provider("not-a-model")
+
+
+def test_lookup_nudge_fires_once_after_a_hand_fetch_and_not_after_a_lookup():
+    from orchestrator import core
+    from orchestrator.providers.base import ToolCall
+
+    n = core._LookupNudge()
+    assert not n.due()
+    n.note(ToolCall(id="1", name="run_shell", arguments={"command": "curl -s https://x.test/api"}), "{...}")
+    assert n.due()
+    n.nudged = True
+    assert not n.due()
+    m = core._LookupNudge()
+    m.note(ToolCall(id="1", name="run_shell", arguments={"command": "curl -s https://x.test/api"}), "[exit code 7] failed")
+    assert not m.due()                                   # a failed fetch teaches nothing
+    m.note(ToolCall(id="2", name="run_shell", arguments={"command": "ls -la"}), "ok")
+    assert not m.due()                                   # not a web fetch
+    k = core._LookupNudge()
+    k.note(ToolCall(id="1", name="run_shell", arguments={"command": "curl https://x.test"}), "ok")
+    k.note(ToolCall(id="2", name="lookup", arguments={"action": "save"}), "saved")
+    assert not k.due()                                   # already saved one
