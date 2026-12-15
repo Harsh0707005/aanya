@@ -32,36 +32,45 @@ def test_mounts_platform_tools_without_file_access(monkeypatch):
     assert policy.classify(t) == policy.PLATFORM
 
 
-def test_another_run_waits_then_gets_a_clean_browser(_no_real_browser):
-    assert sb._LEASE.acquire("run-a")
+def test_runs_share_up_to_the_cap_each_with_its_own_slot(monkeypatch, _no_real_browser):
+    monkeypatch.setattr(sb, "_MAX_RUNS", 2)
+    monkeypatch.setattr(sb, "_new_server", lambda: object())
+    assert sb._LEASE.acquire("a") and sb._LEASE.acquire("b")
+    assert sb._LEASE.server("a") is not sb._LEASE.server("b")      # separate current tabs
+    assert sb._LEASE.acquire("c", wait=0.3) is False                  # full
+    assert _no_real_browser.count("reset") == 1                       # only the first cleaned
+
+
+def test_browser_wiped_only_when_the_last_run_leaves(monkeypatch, _no_real_browser):
+    monkeypatch.setattr(sb, "_new_server", lambda: object())
+    sb._LEASE.acquire("a"); sb._LEASE.acquire("b")
+    n = _no_real_browser.count("reset")
+    sb._LEASE.release("a")
+    assert _no_real_browser.count("reset") == n                       # b still working
+    sb._LEASE.release("b")
+    assert _no_real_browser.count("reset") == n + 1
+
+
+def test_a_waiting_run_gets_in_when_one_leaves(monkeypatch):
+    monkeypatch.setattr(sb, "_MAX_RUNS", 1)
+    monkeypatch.setattr(sb, "_new_server", lambda: object())
+    sb._LEASE.acquire("a")
     got = {}
-
-    def other():
-        got["ok"] = sb._LEASE.acquire("run-b", wait=5)
-
-    th = threading.Thread(target=other)
-    th.start()
-    time.sleep(0.4)
-    assert "ok" not in got            # still waiting while run-a holds it
-    sb._LEASE.release("run-a")
-    th.join(3)
+    th = threading.Thread(target=lambda: got.update(ok=sb._LEASE.acquire("b", wait=5)))
+    th.start(); time.sleep(0.4)
+    assert "ok" not in got
+    sb._LEASE.release("a"); th.join(3)
     assert got["ok"] is True
-    assert _no_real_browser.count("reset") >= 3   # start of a, end of a, start of b
 
 
-def test_busy_answer_when_it_never_frees():
-    assert sb._LEASE.acquire("run-a")
-    assert sb._LEASE.acquire("run-b", wait=0.3) is False
-
-
-def test_a_quiet_run_loses_the_lease():
-    assert sb._LEASE.acquire("run-a")
-    assert sb._LEASE.acquire("run-b", wait=2, lease=0.0) is True
+def test_a_quiet_run_loses_its_place(monkeypatch):
+    monkeypatch.setattr(sb, "_MAX_RUNS", 1)
+    sb._LEASE.acquire("a")
+    assert sb._LEASE.acquire("b", wait=2, lease=0.0) is True
 
 
 def test_same_run_keeps_it_across_calls():
-    assert sb._LEASE.acquire("run-a")
-    assert sb._LEASE.acquire("run-a", wait=0.1)
+    assert sb._LEASE.acquire("a") and sb._LEASE.acquire("a", wait=0.1)
 
 
 def test_new_tab_refused_at_the_cap(monkeypatch):
