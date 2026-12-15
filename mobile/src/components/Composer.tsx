@@ -6,7 +6,7 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Modal, StyleSheet, TextInput, View } from 'react-native';
+import { ActivityIndicator, Modal, Platform, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { plainError, uploadFile, type Upload } from '@/lib/api';
@@ -44,8 +44,6 @@ export function Composer({
   const [hearing, setHearing] = useState(false);
   const [note, setNote] = useState('');
   const [menu, setMenu] = useState(false);
-  // The box grows with what is typed, up to eight lines, then scrolls inside.
-  const [boxHeight, setBoxHeight] = useState(MIN_HEIGHT);
   const live = useRef<LiveSpeech | null>(null);
   const spokenOver = useRef('');
   const [viewing, setViewing] = useState<Picked | null>(null);
@@ -275,11 +273,12 @@ export function Composer({
             placeholder={listening ? 'Listening…' : hearing ? 'Writing it down…' : placeholder}
             placeholderTextColor={listening ? t.ember : t.ink3}
             multiline
-            scrollEnabled={boxHeight >= MAX_HEIGHT}
-            onContentSizeChange={(e) => setBoxHeight(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(e.nativeEvent.contentSize.height) + PAD * 2)))}
             autoFocus={autoFocus}
             textAlignVertical="top"
-            style={{ flex: 1, height: boxHeight, paddingTop: PAD, paddingBottom: PAD, paddingHorizontal: 6, fontSize: 17, lineHeight: LINE, letterSpacing: -0.2, color: t.ink }}
+            // The phone sizes the box to its words, between these two limits, and
+            // scrolls inside past the second. Setting the height from the measured
+            // content fed back on itself on iPhone and made the whole chat jump.
+            style={{ flex: 1, minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT, ...(Platform.OS === 'web' ? ({ fieldSizing: 'content' } as any) : null), paddingTop: PAD, paddingBottom: PAD, paddingHorizontal: 6, fontSize: 17, lineHeight: LINE, letterSpacing: -0.2, color: t.ink }}
           />
           {ready && !listening ? null : (
             <Press dim onPress={mic} disabled={hearing} accessibilityLabel={listening ? 'Stop listening' : 'Speak a message'} style={styles.side}>
