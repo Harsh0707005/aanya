@@ -124,8 +124,6 @@ def classify(tool) -> str:
     runs_on = (getattr(tool, "runs_on", None) or "server").strip().lower()
     if runs_on in ("device", "either"):
         return DEVICE
-    if name.startswith("server_browser_"):
-        return PLATFORM  # aanya's own signed-out browser on the browser server
     if name in _OWNER_ONLY:
         return OWNER_ONLY
     if name in _CREDENTIALED:

@@ -1151,18 +1151,6 @@ def _with_request_context(query: str, context_parts: list[str]) -> str:
     )
 
 
-def _release_server_browser(scratch_key) -> None:
-    """Hand the shared server browser back (and wipe it) when a run ends, if this
-    run used it. Never raises and costs nothing when the browser is not in use."""
-    mod = sys.modules.get("orchestrator.tools.server_browser")
-    if mod is None or not scratch_key:
-        return
-    try:
-        mod._LEASE.release(str(scratch_key))
-    except Exception:
-        pass
-
-
 def run(
     query: str,
     voice: bool = False,
@@ -1639,7 +1627,6 @@ def run(
         if mission_token is not None:
             _supervisor.end(mission_token)
         busy_marker.leave()
-        _release_server_browser(scratch_key)
         scratchpad.clear(scratch_key)
         scratchpad.set_current(None)
         outbound_files.clear(scratch_key)
