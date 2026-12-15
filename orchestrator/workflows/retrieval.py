@@ -11,11 +11,34 @@ whatever's in the (small, personal-scale) `workflows` table.
 """
 
 import json
+import re
 
 import numpy as np
 
 from ..memory.embeddings import embed
 from . import store
+
+# Saved from the days when an edit to a file meant writing a script for it. One
+# edit_file call does these now, so following the old recipe is the slow way.
+# Skipped when matching (not deleted): only routines whose every step is a script
+# or a look at the result, and which are about a plain edit.
+_BY_SCRIPT = {"workspace_shell", "run_shell", "terminal", "send_file", "view_image", "read_file", "wait_for", "share_with_user", "cursor_agent", "claude_code"}
+_PLAIN_EDIT = re.compile(
+    r"\b(remove|replace|change|swap)\b.{0,30}\bbackground|\bcut-?out\b|\b(crop|resiz|compress|watermark|collage|trim|rotat|caption|mute|merge|split|convert|redact|composite|overlay)\w*\b.{0,60}"
+    r"\b(image|photo|picture|pdf|video|clip|reel|audio|slide|docx?|word|png|jpe?g|file)s?\b|\b(image|photo|picture|pdf|video|clip|reel|slide)s?\b.{0,40}\b(crop|resiz|compress|watermark|trim|merge|rotat)\w*", re.I)
+
+
+def _outdated(w: dict) -> bool:
+    if not _PLAIN_EDIT.search(str(w.get("title") or "")):
+        return False
+    try:
+        steps = w.get("steps")
+        steps = json.loads(steps) if isinstance(steps, str) else steps
+        tools = {str(s.get("tool") or s.get("tool_name") or "") for s in steps or [] if isinstance(s, dict)}
+    except (TypeError, ValueError):
+        return False
+    return bool(tools) and tools <= _BY_SCRIPT
+
 
 _TOP_K = 2
 _MIN_SCORE = 0.30
@@ -42,7 +65,7 @@ def relevant_workflows(query: str) -> str:
     q_emb = embed(query)
     if q_emb is None:
         return ""
-    workflows = store.all_active()
+    workflows = [w for w in store.all_active() if not _outdated(w)]
     if not workflows:
         return ""
 

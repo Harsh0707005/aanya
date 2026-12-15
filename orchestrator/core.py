@@ -1800,6 +1800,19 @@ _MAY_CLAIM_ACTION = re.compile(
     r"setting|created|creating|booked|posted|saved|updated|deleted|added|kicked|filed|in progress|shortly|in a moment|back (?:to|with))\b", re.I)
 
 
+# A promise to deliver, with nothing started: no judgement needed. "Still" is a
+# report on work already running, which the model check below looks at.
+_PROMISED = re.compile(
+    r"\b(?:send|share|get back|have (?:it|that)|bring|drop|post)\b[^.?!\n]{0,70}\b(?:in a (?:moment|minute|bit|sec\w*)|shortly|right away|as soon as|once (?:it|that)|when (?:it|that)'?s)\b"
+    r"|\b(?:one moment|give me a (?:moment|minute|sec\w*)|hang on|back in a (?:moment|minute))\b", re.I)
+
+_UNBACKED_SYSTEM = (
+    "An assistant wrote this reply WITHOUT having done anything. Would the person reading it believe that something "
+    "has been done, is being done now, or will be sent to them shortly (a file, a check, a booking, a change)? "
+    'YES also for "doing it now" and "I\'ll send it in a moment". NO when the reply itself is the whole answer (facts, '
+    'advice, written text), or it asks or offers ("want me to...?"). Answer YES or NO.')
+
+
 def _claims_unbacked_action(text: str) -> bool:
     """True when the reply states that something is being done or was done
     (sent, filed, checked, changed...) rather than drafting, asking or planning.
@@ -1810,27 +1823,32 @@ def _claims_unbacked_action(text: str) -> bool:
     other_script = sum(1 for c in text if ord(c) > 0x2ff and c.isalpha()) > 10
     if not other_script and not _MAY_CLAIM_ACTION.search(text):
         return False          # a fact, an explanation, a greeting: nothing to check, and the person is waiting
-    try:
-        from .config import provider_for_role
-        from .providers import hints
-        from .providers.base import Message
-
-        t1 = hints.thinking.set("never")
-        t2 = hints.max_output_tokens.set(4)
+    if _PROMISED.search(text) and not re.search(r"\bstill\b|\?\s*$|\byou (?:can|could)\b|^\s*>|\"", text, re.I | re.M):
+        return True
+    for attempt in (1, 2):
         try:
-            res = provider_for_role("utility").complete(
-                [Message(role="user", content=text)],
-                system=("Does this assistant reply state that it is performing, or has "
-                        "performed, a real action in the world (sending, filing, posting, "
-                        "checking, changing something), as opposed to drafting text, "
-                        "asking a question, giving advice or planning? Answer YES or NO."),
-            )
-            return (res.content or "").strip().upper().lstrip("*\"'` ").startswith("Y")
-        finally:
-            hints.max_output_tokens.reset(t2)
-            hints.thinking.reset(t1)
-    except Exception:
-        return False
+            return _judge_unbacked(text)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[orchestrator] the did-she-do-it check failed (try {attempt}): {str(exc)[:160]}", file=sys.stderr)
+    return False
+
+
+def _judge_unbacked(text: str) -> bool:
+    from .config import provider_for_role
+    from .providers import hints
+    from .providers.base import Message
+
+    t1 = hints.thinking.set("never")
+    t2 = hints.max_output_tokens.set(4)
+    try:
+        res = provider_for_role("utility").complete(
+            [Message(role="user", content=text)],
+            system=_UNBACKED_SYSTEM,
+        )
+        return (res.content or "").strip().upper().lstrip("*\"'` ").startswith("Y")
+    finally:
+        hints.max_output_tokens.reset(t2)
+        hints.thinking.reset(t1)
 
 
 def _finish_reason(response) -> str:

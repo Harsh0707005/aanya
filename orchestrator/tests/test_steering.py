@@ -390,4 +390,41 @@ def test_a_plain_answer_is_not_held_up_by_the_claim_check(monkeypatch):
     assert not asked
     for claim in ("I've sent the email.", "On it, checking now.", "Your reminder is scheduled.", "Pulling that up, back in a moment."):
         core._claims_unbacked_action(claim)
-    assert len(asked) == 4
+    assert len(asked) == 6      # three need judging (each tried twice here, since it fails); the plain promise does not
+
+
+def test_a_promise_with_nothing_started_is_caught_without_a_model(monkeypatch):
+    from orchestrator import core
+
+    monkeypatch.setattr(core, "_judge_unbacked", lambda t: False)
+    assert core._claims_unbacked_action("Cropping it square for your DP now, I'll keep the couple centred and send it over in a moment.")
+    for fine in ("It's still rendering, I'll send it as soon as it's done.", "Want me to send it in a moment?", "EMI is 16,795 a month.", 'Say: "I\'ll send it shortly."'):
+        assert not core._claims_unbacked_action(fine)
+
+
+def test_a_broken_check_is_tried_again(monkeypatch):
+    from orchestrator import core
+
+    calls = []
+
+    def flaky(t):
+        calls.append(t)
+        if len(calls) == 1:
+            raise TimeoutError("slow")
+        return True
+
+    monkeypatch.setattr(core, "_judge_unbacked", flaky)
+    assert core._claims_unbacked_action("Done, the table is booked.") and len(calls) == 2
+
+
+def test_old_scripted_recipes_for_plain_edits_are_not_suggested():
+    import json
+
+    from orchestrator.workflows import retrieval
+
+    by_script = json.dumps([{"tool": "workspace_shell", "arguments": {}}, {"tool": "send_file", "arguments": {}}])
+    other = json.dumps([{"tool": "browser_navigate", "arguments": {}}])
+    assert retrieval._outdated({"title": "Remove background from a portrait photo with faces untouched", "steps": by_script})
+    assert retrieval._outdated({"title": "Trim and caption a video clip", "steps": by_script})
+    assert not retrieval._outdated({"title": "Remove background from a photo on the studio site", "steps": other})
+    assert not retrieval._outdated({"title": "Deploy the bakery website", "steps": by_script})

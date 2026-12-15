@@ -218,6 +218,9 @@ def test_core_sets_the_effort_hint_for_the_run_and_resets_it(monkeypatch):
     """A foreground standard turn runs the provider under the 'low' hint; a
     worker turn under none; and nothing leaks past the run."""
     from orchestrator.providers import hints
+    from orchestrator import core as _core
+
+    monkeypatch.setattr(_core, "_claims_unbacked_action", lambda t: False)      # counts the run's own calls only
     from orchestrator.providers.base import Response
 
     seen = []

@@ -170,7 +170,7 @@ def prompt_block(user_id=None) -> str:
         "computer is brought over with fetch_from_device(path) before an agent can work on it; "
         "a finished file is handed back with send_file (it appears in the chat) or "
         "save_to_device (written onto their computer). Ordinary documents, sheets and decks take one "
-        "make_file call, and a change to any existing file (PDF, Office, picture, video, audio) takes one edit_file call: use it before writing any script for an edit, and for a tweak run it again on the original file with the changed values. For custom work the shell's python3 already has openpyxl, python-docx, python-pptx, "
+        "make_file call, and a change to any existing file (PDF, Office, picture, video, audio) takes one edit_file call: use it before writing any script for an edit, and for a tweak run it again on the original file with the changed values (older notes or saved routines that do such an edit with ffmpeg, rembg or python scripts are out of date). For custom work the shell's python3 already has openpyxl, python-docx, python-pptx, "
         "pandas, matplotlib, reportlab, weasyprint, Pillow, pypdf and beautifulsoup4, with soffice, pdftoppm and "
         "ffmpeg beside it; nothing needs installing. Never quote this server path to the "
         "person, nor folders like out/ or files/; describe files by name."
