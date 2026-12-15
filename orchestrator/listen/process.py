@@ -258,9 +258,13 @@ def _ask_model(file_tuple, prompt: str, language: str | None = None):
     lang = language or _language()
     if lang:
         options["language"] = lang
-    return OpenAI(api_key=api_key).audio.transcriptions.create(
+    result = OpenAI(api_key=api_key).audio.transcriptions.create(
         model=_MODEL, file=file_tuple, response_format="verbose_json",
         timestamp_granularities=["word", "segment"], **options)
+    from .. import metering
+
+    metering.record_speech(result, _MODEL)
+    return result
 
 
 # Sometimes the model answers in a flat style: no capitals, no full stops,

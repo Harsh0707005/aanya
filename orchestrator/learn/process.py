@@ -103,6 +103,9 @@ def transcribe(wav: Path) -> list[dict]:
             model="whisper-1", file=fh, response_format="verbose_json",
             language=(os.environ.get("VOICE_STT_LANGUAGE") or "en").strip() or None,
         )
+    from .. import metering
+
+    metering.record_speech(res)
     out = []
     for seg in getattr(res, "segments", None) or []:
         d = seg if isinstance(seg, dict) else getattr(seg, "__dict__", {}) or {}

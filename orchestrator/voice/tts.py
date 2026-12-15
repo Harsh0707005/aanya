@@ -205,6 +205,12 @@ def synthesize_wav_bytes(text: str, instructions: str | None = None) -> bytes:
             if chunk:
                 buf += chunk
 
+    try:
+        from .. import metering
+
+        metering.record_units("openai", _MODEL, "tts_1k_chars", len(text) / 1000.0, what="text-to-speech")
+    except Exception:
+        pass
     return _pcm_to_wav(bytes(buf))
 
 

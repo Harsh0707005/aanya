@@ -272,6 +272,12 @@ def _grok_image(
 
     if status < 200 or status >= 300:
         return f"error: Grok image API {_error_text(status, raw)}"
+    try:
+        from .. import metering
+
+        metering.record_units("grok", str(body.get("model") or "image"), "image", float(body.get("n") or 1), what="pictures")
+    except Exception:
+        pass
 
     try:
         data = json.loads(raw) if raw.strip() else {}

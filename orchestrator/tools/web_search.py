@@ -604,6 +604,12 @@ def _attempt_grok(q: str, num: int, domain: str, lang: str) -> tuple[str | None,
         return None, "grok returned invalid JSON"
     if isinstance(data, dict) and data.get("error"):
         return None, f"grok error: {str(data.get('error'))[:160]}"
+    try:
+        from .. import metering
+
+        metering.record_search(data if isinstance(data, dict) else {}, _GROK_SEARCH_MODEL)
+    except Exception:
+        pass
     results = _grok_payload_to_results(data, num)
     if not results:
         return None, "grok returned no usable results"

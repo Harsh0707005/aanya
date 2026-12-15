@@ -2327,10 +2327,18 @@ def _run_loop(
         _m0 = time.monotonic()
         while True:
             try:
-                response = _complete_with_retry(
-                    provider, messages, tools, system, cancel_event,
-                    patient=_is_worker_source(source), show_text=True,
-                )
+                # Counted as the run's own work (a chat turn, a task, a schedule...),
+                # apart from the helper calls made around it.
+                from . import metering as _metering
+
+                _purpose = _metering.purpose.set(str(source).split(":", 1)[0] if _is_worker_source(source) else "chat")
+                try:
+                    response = _complete_with_retry(
+                        provider, messages, tools, system, cancel_event,
+                        patient=_is_worker_source(source), show_text=True,
+                    )
+                finally:
+                    _metering.purpose.reset(_purpose)
                 break
             except Exception as exc:
                 switched = _switch_provider_after_failure(exc, provider, providers_tried)

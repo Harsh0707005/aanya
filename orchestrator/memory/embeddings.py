@@ -58,6 +58,7 @@ def embed(text: str) -> list[float] | None:
     try:
         try:
             result = client.embeddings.create(model=_MODEL, input=text)
+            _meter(result)
             vec = result.data[0].embedding
         except Exception:
             return None
@@ -72,6 +73,15 @@ def embed(text: str) -> list[float] | None:
         waiting.set()
 
 
+def _meter(result) -> None:
+    try:
+        from .. import metering
+
+        metering.record_tokens("embeddings", _MODEL, int(getattr(result.usage, "total_tokens", 0) or 0), what="embeddings")
+    except Exception:
+        pass
+
+
 def embed_many(texts: list[str]) -> list[list[float]] | None:
     """Embeddings for several texts in one request (same order), or None."""
     if not texts:
@@ -81,6 +91,7 @@ def embed_many(texts: list[str]) -> list[list[float]] | None:
         return None
     try:
         result = client.embeddings.create(model=_MODEL, input=list(texts))
+        _meter(result)
         return [d.embedding for d in sorted(result.data, key=lambda d: d.index)]
     except Exception:
         return None

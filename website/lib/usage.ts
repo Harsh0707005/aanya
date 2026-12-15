@@ -43,6 +43,28 @@ export type UsageUser = {
   worker_slots: { running: number; queued: number };
 };
 
+/** What was really spent, counted at every model call (metering.py). */
+export type SpendLine = {
+  calls: number; input: number; cached: number; cache_write: number; output: number;
+  seconds: number; units: number; cost: number; share?: number;
+};
+export type SpendProvider = SpendLine & { models: Record<string, SpendLine>; purposes: Record<string, SpendLine> };
+export type SpendUser = SpendLine & {
+  user_id: string; name: string; email: string; api_cost: number; agent_cost: number;
+  providers: Record<string, SpendLine>;
+};
+export type SpendReport = {
+  start: string; end: string; counting_since: string | null; complete: boolean; metering_on: boolean;
+  total: SpendLine; api_cost: number; agent_cost: number;
+  providers: Record<string, SpendProvider>; users: SpendUser[];
+};
+
+export const PROVIDER_NAMES: Record<string, string> = {
+  deepseek: "DeepSeek", openai: "OpenAI", claude: "Claude API", gemini: "Gemini", grok: "Grok",
+  embeddings: "Embeddings", claude_code: "Claude Code", cursor: "Cursor",
+};
+export const AGENT_PROVIDERS = ["claude_code", "cursor"];
+
 export type UsageResponse = {
   enforced: boolean;
   day: string;
@@ -59,6 +81,7 @@ export type UsageResponse = {
     tasks: { running: number; queued: number };
   };
   month?: MonthBreakdown;
+  spend?: SpendReport;
   users: UsageUser[];
 };
 

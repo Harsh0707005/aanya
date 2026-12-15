@@ -71,6 +71,31 @@ class ModelProvider(ABC):
     specific provider's SDK types directly.
     """
 
+    def __init_subclass__(cls, **kwargs):
+        """Every adapter's ``complete`` is counted, whoever calls it. Done
+        here so a new adapter, or a new helper that calls a model, is metered
+        without remembering to (see orchestrator/metering.py)."""
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("complete")
+        if own is None or getattr(own, "_metered", False):
+            return
+
+        def complete(self, *args, **kw):
+            response = own(self, *args, **kw)
+            try:
+                from .. import metering
+
+                name = metering.provider_key(self)
+                metering.record_call(name, getattr(response, "model", "") or "", getattr(response, "usage", None),
+                                     input_includes_cached=name != "claude")
+            except Exception:
+                pass
+            return response
+
+        complete._metered = True
+        complete.__doc__ = own.__doc__
+        cls.complete = complete
+
     @abstractmethod
     def complete(
         self,

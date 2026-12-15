@@ -13,6 +13,8 @@ import {
   dayLabel,
   exact,
   money,
+  AGENT_PROVIDERS,
+  PROVIDER_NAMES,
   percent,
   personLabel,
   type DailyUsage,
@@ -22,6 +24,8 @@ import {
   type LimitSetting,
   type LimitValues,
   type MonthBreakdown,
+  type SpendLine,
+  type SpendReport,
   type UsageResponse,
   type UsageUser,
   type UserUsageResponse,
@@ -323,7 +327,100 @@ function LimitsEditor({
    cost on each day so far.
    ------------------------------------------------------------------------- */
 
-function MonthView({ month, users, today }: { month: MonthBreakdown | undefined; users: UsageUser[]; today: string }) {
+/* Real spend: every model call, the coding agents, speech and pictures,
+   counted where they happen and priced per model. */
+function SpendView({ spend }: { spend: SpendReport | undefined }) {
+  if (!spend) return null;
+  const providers = Object.entries(spend.providers).sort((a, b) => b[1].cost - a[1].cost);
+  const apis = providers.filter(([k]) => !AGENT_PROVIDERS.includes(k));
+  const agents = providers.filter(([k]) => AGENT_PROVIDERS.includes(k));
+  const tokens = (l: SpendLine) => l.input + l.cached + l.cache_write + l.output;
+  const since = spend.counting_since
+    ? new Date(spend.counting_since + "T00:00:00Z").toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" })
+    : null;
+  if (!spend.metering_on) return <p className="us-note mo-note">Spend counting is off on this server.</p>;
+  if (providers.length === 0) {
+    return <p className="us-note mo-note">Spend by provider is being counted from now on. Nothing has been recorded yet.</p>;
+  }
+  return (
+    <section className="us-section" aria-labelledby="sp-title">
+      <h2 id="sp-title" className="us-h2">What was spent, by provider</h2>
+      <div className="admin-tiles us-tiles sp-tiles">
+        <div className="admin-tile">
+          <span className="admin-tile-value">{money(spend.api_cost)}</span>
+          <span className="admin-tile-label">Model APIs</span>
+          <span className="us-tile-sub">{compact(apis.reduce((n, [, v]) => n + v.calls, 0))} calls</span>
+        </div>
+        {agents.map(([k, v]) => (
+          <div className="admin-tile" key={k}>
+            <span className="admin-tile-value">{compact(v.calls)} runs</span>
+            <span className="admin-tile-label">{PROVIDER_NAMES[k] ?? k}</span>
+            <span className="us-tile-sub">{compact(tokens(v))} tokens · {money(v.cost)} at list price</span>
+          </div>
+        ))}
+      </div>
+      {!spend.complete && since ? (
+        <p className="us-note mo-note">Counted since {since}, so this month is partial. Compare with each provider&apos;s own bill from that date.</p>
+      ) : null}
+      <div className="mo-grid-box" tabIndex={0} role="region" aria-label="Spend by provider">
+        <table className="mo-grid sp-grid">
+          <thead>
+            <tr><th scope="col">Provider</th><th scope="col">Calls</th><th scope="col">Fresh input</th><th scope="col">Cached</th><th scope="col">Output</th><th scope="col">Cost</th></tr>
+          </thead>
+          <tbody>
+            {providers.map(([k, v]) => (
+              <tr key={k}>
+                <th scope="row" title={Object.entries(v.purposes).sort((a, b) => b[1].cost - a[1].cost).map(([p, l]) => `${p}: ${money(l.cost)} · ${compact(l.calls)} calls`).join("\n")}>
+                  {PROVIDER_NAMES[k] ?? k}
+                  <small className="sp-models">{Object.keys(v.models).slice(0, 3).join(", ")}</small>
+                </th>
+                <td>{compact(v.calls)}</td><td>{compact(v.input)}</td><td>{compact(v.cached)}</td><td>{compact(v.output)}</td>
+                <td>{money(v.cost)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <h2 className="us-h2 sp-h2">By person</h2>
+      <div className="mo-grid-box" tabIndex={0} role="region" aria-label="Spend by person">
+        <table className="mo-grid sp-grid">
+          <thead>
+            <tr>
+              <th scope="col">Person</th><th scope="col">Model APIs</th>
+              <th scope="col">Claude Code</th><th scope="col">Cursor</th><th scope="col">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {spend.users.map((u) => {
+              const cc = u.providers.claude_code;
+              const cu = u.providers.cursor;
+              const share = (l: SpendLine | undefined) => (l ? `${Math.round((l.share ?? 0) * 100)}% · ${compact(l.calls)} runs` : "none");
+              return (
+                <tr key={u.user_id}>
+                  <th scope="row" title={Object.entries(u.providers).map(([p, l]) => `${PROVIDER_NAMES[p] ?? p}: ${money(l.cost)}`).join("\n")}>
+                    {u.name || u.email || "Owner or unassigned"}
+                  </th>
+                  <td>{money(u.api_cost)}</td>
+                  <td title={cc ? `${money(cc.cost)} at list price` : ""}>{share(cc)}</td>
+                  <td title={cu ? `${money(cu.cost)} at list price` : ""}>{share(cu)}</td>
+                  <td>{money(u.cost)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="us-note mo-note">
+        Every model call is counted here, including the small helper calls, at each model&apos;s own list price. Claude Code and Cursor show each
+        person&apos;s share of all use this month; their dollar figure is the list price of the tokens, not what a subscription bills. Speech and
+        pictures are priced at estimated rates.
+      </p>
+    </section>
+  );
+}
+
+function MonthView({ month, users, today, spend }: { month: MonthBreakdown | undefined; users: UsageUser[]; today: string; spend?: SpendReport }) {
   const gridBox = useRef<HTMLDivElement | null>(null);
   // Newest days are the interesting ones: start the table scrolled to the right.
   useEffect(() => {
@@ -375,9 +472,11 @@ function MonthView({ month, users, today }: { month: MonthBreakdown | undefined;
         </div>
       </div>
       <p className="us-note mo-note">
-        Cost is an estimate from tokens at the default model&apos;s list prices ($0.14 per million fresh input, $0.0028 cached, $0.28 output). It covers
-        the main model only: coding agents, image and video generation, and the small helper calls are not counted. The month resets on the 1st (UTC).
+        The figures above are the allowance meter: the main model only, at the default model&apos;s list prices. The full spend, with helper calls,
+        other models and the coding agents, is in the table below. The month resets on the 1st (UTC).
       </p>
+
+      <SpendView spend={spend} />
 
       <section className="us-section" aria-labelledby="mo-use-title">
         <h2 id="mo-use-title" className="us-h2">Usage this month</h2>
@@ -702,7 +801,7 @@ export default function AdminUsagePage() {
           </section>
           ) : null}
 
-          {tab === "month" ? <MonthView month={data.month} users={data.users} today={data.day} /> : null}
+          {tab === "month" ? <MonthView month={data.month} users={data.users} today={data.day} spend={data.spend} /> : null}
 
           {tab === "overview" ? (<>
           <div className={`admin-tiles us-tiles${loading ? " is-loading" : ""}`}>

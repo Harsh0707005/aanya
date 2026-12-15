@@ -755,6 +755,9 @@ def transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
             response_format="verbose_json",
             **options,
         )
+        from . import metering
+
+        metering.record_speech(result)
     except Exception as exc:
         from . import user_errors
 

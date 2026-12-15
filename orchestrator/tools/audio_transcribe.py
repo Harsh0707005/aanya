@@ -516,6 +516,12 @@ def _call_openai_transcription(
     kwargs = _transcription_kwargs(model, language, prompt)
     with path.open("rb") as fh:
         result = client.audio.transcriptions.create(file=fh, **kwargs)
+    try:
+        from .. import metering
+
+        metering.record_speech(result, str(kwargs.get("model") or "whisper-1"))
+    except Exception:
+        pass
     return _result_to_dict(result)
 
 

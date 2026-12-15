@@ -417,6 +417,12 @@ def _grok_video(
     model_used = data.get("model") if isinstance(data.get("model"), str) and data.get("model") else chosen
     size = path.stat().st_size
     reported = video.get("duration")
+    try:
+        from .. import metering
+
+        metering.record_units("grok", str(model_used), "video_second", float(reported or body.get("duration") or 6), what="video")
+    except Exception:
+        pass
     extra = f", duration {reported}s" if reported is not None else ""
     if probe and probe[0]:
         extra += f", ffprobe {probe[0]}"

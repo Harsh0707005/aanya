@@ -185,6 +185,22 @@ def _recent_session(cwd: str) -> tuple[str, float] | None:
     return (sid, age) if 0 <= age <= window else None
 
 
+def _meter_run(event: dict) -> None:
+    """Count this run against the person it ran for. Cursor reports tokens but
+    no price; inputTokens already includes what it read from its cache."""
+    try:
+        from .. import metering
+
+        u = event.get("usage") or {}
+        cached = int(u.get("cacheReadTokens") or 0)
+        metering.record_agent(
+            "cursor", "auto", fresh=max(0, int(u.get("inputTokens") or 0) - cached), cached=cached,
+            cache_write=int(u.get("cacheWriteTokens") or 0), output=int(u.get("outputTokens") or 0),
+            seconds=float(event.get("duration_ms") or 0) / 1000.0)
+    except Exception:
+        pass
+
+
 def _remember_session(cwd: str, session_id: str) -> None:
     try:
         with _SESSIONS_LOCK:
@@ -505,6 +521,7 @@ def _cursor_agent_locked(
         elif etype == "result":
             result_text = event.get("result", "")
             is_error = bool(event.get("is_error"))
+            _meter_run(event)
 
     proc.wait()
     out_of_memory = allowance.finish()

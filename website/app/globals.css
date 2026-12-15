@@ -2055,3 +2055,10 @@ html.splash-on .site-header .brand-mark { opacity: 0; }
 .fb-compose { margin-top: .7rem; display: grid; gap: .5rem; max-width: 70ch; }
 .fb-compose textarea { width: 100%; padding: .65rem .8rem; border-radius: .6rem; border: 1px solid var(--line-strong); background: var(--surface); color: inherit; font: inherit; resize: vertical; }
 .fb-actions { display: flex; gap: .4rem; margin-top: .6rem; flex-wrap: wrap; }
+
+/* Admin usage: real spend by provider and person */
+.sp-tiles { margin-bottom: 1rem; }
+.sp-h2 { margin-top: 1.75rem; }
+.sp-grid th[scope="row"] { text-align: left; white-space: nowrap; }
+.sp-grid td { text-align: right; font-variant-numeric: tabular-nums; }
+.sp-models { display: block; font-weight: 400; font-size: var(--step--1); color: var(--text-3); }

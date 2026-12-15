@@ -79,8 +79,24 @@ def all_usage(days: int = 7, _admin=Depends(require_admin)) -> dict:
         "rate_limiter": limits.limiter().stats(),
         "overall": overall,
         "month": quota.month_breakdown(),
+        "spend": _spend(users),
         "users": users,
     }
+
+
+def _spend(users: list[dict]) -> dict:
+    """This month's real spend by provider and by person (see metering.py),
+    with names filled in from the usage rows."""
+    from . import metering
+
+    report = metering.month_report()
+    names = {str(u.get("user_id")): (u.get("display_name") or u.get("email") or "") for u in users}
+    emails = {str(u.get("user_id")): (u.get("email") or "") for u in users}
+    for row in report["users"]:
+        row["name"] = names.get(row["user_id"], "")
+        row["email"] = emails.get(row["user_id"], "")
+    report["metering_on"] = metering.enabled()
+    return report
 
 
 @router.get("/admin/usage/{user_id}")

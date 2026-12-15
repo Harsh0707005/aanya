@@ -71,6 +71,33 @@ _FALLBACKS = {"haiku": "sonnet", "sonnet": "opus", "opus": "sonnet", "fable": "o
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
+def _meter_run(event: dict, model: str) -> None:
+    """Count this run against the person it ran for, from Claude Code's own
+    figures: tokens per model and the list-price cost it reports."""
+    try:
+        from .. import metering
+
+        seconds = float(event.get("duration_ms") or 0) / 1000.0
+        per_model = event.get("modelUsage") or {}
+        if per_model:
+            for i, (name, u) in enumerate(per_model.items()):
+                metering.record_agent(
+                    "claude_code", name, fresh=int(u.get("inputTokens") or 0),
+                    cached=int(u.get("cacheReadInputTokens") or 0),
+                    cache_write=int(u.get("cacheCreationInputTokens") or 0),
+                    output=int(u.get("outputTokens") or 0), seconds=seconds if i == 0 else 0.0,
+                    cost_usd=u.get("costUSD"))
+            return
+        u = event.get("usage") or {}
+        metering.record_agent(
+            "claude_code", model, fresh=int(u.get("input_tokens") or 0),
+            cached=int(u.get("cache_read_input_tokens") or 0),
+            cache_write=int(u.get("cache_creation_input_tokens") or 0),
+            output=int(u.get("output_tokens") or 0), seconds=seconds, cost_usd=event.get("total_cost_usd"))
+    except Exception:
+        pass
+
+
 def _resolve_model(model: str | None) -> str:
     """A tier alias or a full claude-* model id; anything else -> the default."""
     m = (model or "").strip().lower()
@@ -621,6 +648,7 @@ def _claude_code_locked(
             result_text = event.get("result", "")
             subtype = str(event.get("subtype", ""))
             is_error = bool(event.get("is_error")) or subtype.startswith("error")
+            _meter_run(event, chosen_model)
 
     proc.wait()
     out_of_memory = allowance.finish()
