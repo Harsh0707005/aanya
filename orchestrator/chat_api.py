@@ -19,7 +19,7 @@ import os
 import time
 import re
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -780,8 +780,10 @@ def transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
 
 
 @router.post("/upload")
-async def upload_file(file: UploadFile = File(...)) -> dict:
-    """Store one uploaded file for later attachment to an /ask request."""
+async def upload_file(file: UploadFile = File(...), name: str | None = Form(None)) -> dict:
+    """Store one uploaded file for later attachment to an /ask request. ``name``
+    is what the person calls it, when the copy being sent has a made-up name
+    (a phone's photo picker and clipboard do that)."""
     limit = attachments._MAX_UPLOAD_BYTES
     data = await file.read(limit + 1)  # never hold more than the limit in memory
     if not data:
@@ -789,7 +791,7 @@ async def upload_file(file: UploadFile = File(...)) -> dict:
     try:
         meta = attachments.save_upload(
             data,
-            file.filename or "upload",
+            (name or "").strip() or file.filename or "upload",
             file.content_type or "",
         )
     except ValueError as exc:

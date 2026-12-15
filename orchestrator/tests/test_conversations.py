@@ -227,7 +227,7 @@ def test_turns_for_conversation_shapes_messages_and_caps(clean_conv, monkeypatch
     assert messages[0] == Message(role="user", content="q0")
     assert messages[1].role == "assistant" and messages[1].content == "a0"
     assert messages[2].content == "q1"
-    assert "Actions I took this turn: tool=t1" in messages[3].content
+    assert messages[3].content == "a1" and "tool=t1" in messages[4].content   # what ran is a system note, not her words
     # Last entry is the attributed background note.
     assert messages[-1].role == "assistant"
     assert "Background task 'background job'" in messages[-1].content

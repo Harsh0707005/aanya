@@ -97,22 +97,38 @@ _NOT_PLAIN = re.compile(r"\b(build|create|design|research|website|web page|deplo
 _bounced: dict[str, float] = {}
 
 
-def _instant_edit(title: str, request: str) -> str | None:
-    """Why this should be an edit_file call instead, or None."""
-    from .. import user_scope
-    from .registry import registered_names
+_FLIGHT = re.compile(r"\b(?:[A-Z]{2}|[A-Z]\d|\d[A-Z])[ -]?\d{2,4}\b")
+_FLIGHT_ASK = re.compile(r"\b(land|landed|landing|arriv\w+|depart\w*|status|track\w*|delay\w*|on time|position|where)\b", re.I)
 
-    if not _PLAIN_EDIT.search(title) or _NOT_PLAIN.search(title) or "edit_file" not in registered_names():
+
+def _instant_flight(title: str) -> str | None:
+    """A "has it landed yet" errand is one everyday call, answered in this turn."""
+    if not (_FLIGHT.search(title) and _FLIGHT_ASK.search(title)):
         return None
+    return _once(title, "error: not started. Look the flight up yourself now: everyday(action='flight_status', symbol='<the flight number>') gives live status, times, gates and whether it has "
+                        "landed in a second or two. Only if that has no record of it, call start_task again.")
+
+
+def _once(title: str, message: str) -> str | None:
+    from .. import user_scope
+
     now = time.time()
     for key in [k for k, t in _bounced.items() if now - t > 600]:
         _bounced.pop(key, None)
     who, what = str(user_scope.effective_user_id()), _normalize(title)[:60]
-    key = f"{who}|{what}"
     if any(k.split("|", 1)[0] == who and difflib.SequenceMatcher(None, what, k.split("|", 1)[1]).ratio() > 0.6 for k in _bounced):
         return None                      # asked a second time: it has been considered
-    _bounced[key] = now
-    return ("error: not started. This looks like an edit edit_file does itself in seconds (remove_background keeps every pixel of the people; crop, text, "
+    _bounced[f"{who}|{what}"] = now
+    return message
+
+
+def _instant_edit(title: str, request: str) -> str | None:
+    """Why this should be an edit_file call instead, or None."""
+    from .registry import registered_names
+
+    if not _PLAIN_EDIT.search(title) or _NOT_PLAIN.search(title) or "edit_file" not in registered_names():
+        return None
+    return _once(title, "error: not started. This looks like an edit edit_file does itself in seconds (remove_background keeps every pixel of the people; crop, text, "
             "merge, trim, convert, replace_text...). Call edit_file now with the person's file and all the steps. Only if it truly can't do this, call start_task again.")
 
 
@@ -160,7 +176,7 @@ def _start_task(title: str, request: str, replace_running: bool = False, kind: s
         replaced = f" Cancelled the earlier task {existing.id} first, as requested."
 
     if existing is None:
-        instant = _instant_edit(title, request)
+        instant = _instant_flight(title) or _instant_edit(title, request)
         if instant:
             return instant
 

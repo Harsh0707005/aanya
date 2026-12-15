@@ -575,7 +575,7 @@ def llm_filter(query: str, hits: list[dict], timeout_s: float = _RERANK_TIMEOUT_
 # How-to notes about cutting subjects out of photos with scripts, learned before
 # edit_file could do it in one call. Followed today they turn 10 seconds into
 # minutes, so they are left out of what she is told (the rows stay as they are).
-_OLD_HOW_TO = re.compile(r"\brembg\b|\bu2net|\balpha[ _-]?matt|\bgrabcut\b|\bonly_mask\b|\bcut-?outs?\b.{0,80}\b(verify|alpha|mask|byte|composit)|\b(composit|alpha)\w*\b.{0,60}\bcut-?outs?\b", re.I | re.S)
+_OLD_HOW_TO = re.compile(r"\bavionio\b|\bflight-?aware\b|\bflight-tracking page|\brembg\b|\bu2net|\balpha[ _-]?matt|\bgrabcut\b|\bonly_mask\b|\bcut-?outs?\b.{0,80}\b(verify|alpha|mask|byte|composit)|\b(composit|alpha)\w*\b.{0,60}\bcut-?outs?\b", re.I | re.S)
 
 
 def relevant_memories(query: str, max_tokens: int | None = None, rerank: bool = True) -> str:

@@ -183,3 +183,17 @@ def test_the_shared_folder_is_only_used_for_confined_people(monkeypatch, tmp_pat
     monkeypatch.setattr(user_workspace, "confined", lambda *a: True)
     monkeypatch.setattr(user_workspace, "root", lambda *a: tmp_path)
     assert outbound_files._shared_workspace() == tmp_path.resolve()
+
+
+def test_an_upload_keeps_the_name_the_person_gave_it(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from orchestrator import attachments, chat_api
+
+    monkeypatch.setattr(attachments, "upload_dir", lambda: tmp_path)
+    app = FastAPI(); app.include_router(chat_api.router)
+    c = TestClient(app)
+    r = c.post("/upload", files={"file": ("3F2A-11.pdf", b"%PDF-1.4", "application/pdf")}, data={"name": "Offer letter.pdf"})
+    assert r.json()["filename"].replace("_", " ") == "Offer letter.pdf"
+    assert c.post("/upload", files={"file": ("a.pdf", b"%PDF-1.4", "application/pdf")}).json()["filename"] == "a.pdf"

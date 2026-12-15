@@ -94,9 +94,9 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
                 kind = "Background task"
             title = source.split(":", 2)[2] if source.count(":") >= 2 else kind.lower()
             note = f"[{kind} '{title}' that I ran completed. Result: {ex['response']}]"
-            if actions:
-                note += f"\n[Actions it took: {actions}]"
             messages.append(Message(role="assistant", content=note))
+            if actions:
+                messages.append(_record(actions, "that task"))
             continue
 
         messages.append(Message(role="user", content=ex["query"]))
@@ -104,13 +104,21 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
         # Replay not just what aanya SAID but what it actually DID that turn, so
         # a follow-up like "what did you just change?" can be answered from the
         # real tool calls instead of the model guessing about its own past.
-        if actions:
-            content += f"\n\n[Actions I took this turn: {actions}]"
         messages.append(Message(role="assistant", content=content))
+        if actions:
+            messages.append(_record(actions, "the turn above"))
     return messages
 
 
-_FOOTER_RE = re.compile(r"\n*\[Actions (?:I took this turn|it took):.*\Z", re.S)
+def _record(actions: str, of: str) -> Message:
+    """What really ran, told to her by the system rather than in her own voice.
+    It used to end her replayed reply as "[Actions I took this turn: ...]", and
+    she learned to write that line INSTEAD of making the call: the person read
+    "checking now, back in a moment" and nothing had been started."""
+    return Message(role="user", content=f"[System log of {of}, not a message from the person. Tools that really ran: {actions}]")
+
+
+_FOOTER_RE = re.compile(r"\n*\[(?:Actions (?:I took(?: this turn)?|it took)|System log of [^\]:]{0,60}|Tools that really ran)\b.*\Z", re.S)
 
 
 def strip_action_footer(text: str) -> str:

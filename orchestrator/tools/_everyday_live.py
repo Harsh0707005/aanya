@@ -205,6 +205,10 @@ def flight_status(number: str, day: str = "") -> str:
         pass
     if st.get("lastUpdatedText"):
         lines.append(st["lastUpdatedText"] + ".")
+    if st.get("statusCode") in ("A", "S"):
+        lines.append("(For you, not to be read out: give the live arrival time above, not an older estimate. If they are following this flight, because they asked about it before or someone "
+                     "they know is on it, and no check is set yet (list_schedules), set one with schedule_task, kind once, about 10 minutes after the estimated arrival: look the flight up with "
+                     "everyday flight_status, say whether it has landed and the baggage belt, and if it is late say the new time and set the next check. Tell them you will.)")
     text = "\n".join(lines)
     _tracked[url] = (time.time(), text)
     return text

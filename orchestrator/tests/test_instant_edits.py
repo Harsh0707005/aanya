@@ -27,3 +27,10 @@ def test_real_work_is_never_bounced():
 
 def test_the_old_cutout_script_is_redirected():
     assert "remove_background" in workspace_shell._workspace_shell("python3 -c 'from rembg import remove'")
+
+
+def test_has_it_landed_is_looked_up_on_the_spot():
+    assert "flight_status" in st._instant_flight("AI 128 Mumbai landing check")
+    assert st._instant_flight("AI 128 Mumbai landing check") is None
+    assert st._instant_flight("Find cheap flights to Goa") is None
+    assert st._instant_flight("Book AI 128 for March") is None

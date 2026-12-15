@@ -444,3 +444,32 @@ def test_old_cutout_recipes_are_not_told_again():
 
     assert retrieval._OLD_HOW_TO.search("stack the ORIGINAL image RGB with rembg's alpha channel (only_mask=True)")
     assert not retrieval._OLD_HOW_TO.search("When editing photos of people, the user requires faces and subject pixels to remain untouched.")
+
+
+def test_a_written_out_action_line_counts_as_nothing_done(monkeypatch):
+    """The live case: "Checking her flight again now... [Actions I took this turn: start_task(...)]" with no call."""
+    from orchestrator import core
+    from orchestrator.providers.base import Response
+
+    seen = []
+
+    class Model:
+        def complete(self, messages, tools=None, system=None):
+            seen.append(messages[-1].content)
+            if len(seen) == 1:
+                return Response(content="Checking her flight again now. I'll come back in a moment.\n\n[Actions I took this turn: start_task(title=\"AI 128\", request=\"" + "x" * 700 + "\")]", model="m", raw={})
+            return Response(content="It has NOT been checked yet.", model="m", raw={})
+
+    monkeypatch.setattr(core, "load_provider", lambda *a, **k: Model())
+    monkeypatch.setattr(core, "_gather_preflight", core._gather_preflight)
+    out = core.run("Status?", source="api")
+    assert "NOT been checked" in out and "called no tool" in seen[1]
+
+
+def test_past_actions_are_replayed_by_the_system_not_in_her_voice():
+    from orchestrator.memory import history
+
+    msgs = history._exchanges_to_messages([{"id": 1, "query": "status?", "response": "Landed.", "actions": "everyday(action=flight_status)", "source": "api"}])
+    assert [m.role for m in msgs] == ["user", "assistant", "user"]
+    assert msgs[1].content == "Landed." and "everyday(action=flight_status)" in msgs[2].content
+    assert history.strip_action_footer("On it.\n\n[System log of the turn above, not a message from the person. Tools that really ran: x]") == "On it."

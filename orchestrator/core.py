@@ -2618,12 +2618,17 @@ def _run_loop(
             messages.append(Message(role="user", content="Write that same reply again in the language I have been using. Only the reply, nothing about this note."))
             continue
 
+        # A written-out "actions" line with no call behind it is proof nothing ran.
+        said = history_strip_action_footer(response.content or "")
+        invented = not response.tool_calls and len(said) < len((response.content or "").rstrip())
+        if invented:
+            print("[orchestrator] the model wrote a list of actions instead of calling the tools", file=sys.stderr)
         if (not response.tool_calls and not action_records and not unbacked_nudged
                 and not _is_worker_source(source)
-                and _claims_unbacked_action(response.content or "")):
+                and (invented or _claims_unbacked_action(said))):
             unbacked_nudged = True
             _status("reply claims an action but no tool was called — asking for the real call")
-            messages.append(Message(role="assistant", content=response.content or ""))
+            messages.append(Message(role="assistant", content=said))
             messages.append(Message(role="user", content=(
                 "You just said an action is happening or done, but you have called no tool in "
                 "this run, so nothing was sent, filed or checked. Make the real tool call now "
