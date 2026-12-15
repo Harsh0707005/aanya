@@ -60,8 +60,9 @@ object Intake {
     if (!name.contains('.')) MimeTypeMap.getSingleton().getExtensionFromMimeType(type)?.let { name += ".$it" }
     val dir = File(context.cacheDir, "intake-" + UUID.randomUUID()).apply { mkdirs() }
     val out = File(dir, name)
-    context.contentResolver.openInputStream(uri)?.use { from -> out.outputStream().use { from.copyTo(it) } } ?: return null
-    mapOf("uri" to Uri.fromFile(out).toString(), "name" to name, "type" to type, "size" to out.length().toDouble())
+    val from = requireNotNull(context.contentResolver.openInputStream(uri))
+    from.use { input -> out.outputStream().use { input.copyTo(it) } }
+    mapOf<String, Any>("uri" to Uri.fromFile(out).toString(), "name" to name, "type" to type, "size" to out.length().toDouble())
   } catch (_: Exception) {
     null
   }
