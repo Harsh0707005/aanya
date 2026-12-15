@@ -121,3 +121,15 @@ def test_one_page_means_one_page(tmp_path):
     from pypdf import PdfReader
 
     assert len(PdfReader(tmp_path / "o.pdf").pages) == 1 and d.PAGES[str(tmp_path / "o.pdf")] == 1
+
+
+def test_a_sheet_can_have_charts_and_counts_stay_counts(tmp_path):
+    from openpyxl import load_workbook
+
+    text = ("## Sheet: Sales\nMonth,Revenue,Units\nJan,₹1000,3\nFeb,₹2000,4\nTotal,=SUM(B2:B3),=SUM(C2:C3)\n"
+            "Chart: column, Revenue by month, A2:A3, B1:B3\nChart: pie, Share, A2:A3, B1:B3\nChart: bar, oops")
+    problem = d.xlsx(tmp_path / "s.xlsx", text)
+    assert "oops" in problem
+    ws = load_workbook(tmp_path / "s.xlsx")["Sales"]
+    assert ws.max_row == 4 and "₹" in ws["B4"].number_format and "₹" not in ws["C4"].number_format
+    assert len(ws._charts) == 2

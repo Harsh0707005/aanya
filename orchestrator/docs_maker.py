@@ -7,6 +7,8 @@ text that still says everything:
 
   .xlsx   CSV. Start each sheet with a line "## Sheet: Name". A cell that starts
           with "=" is a live formula. The first row of a block is its header.
+          "Chart: column, Title, A2:A13, B1:B13" on its own line draws one
+          (column, bar, line or pie; labels, then each series with its header).
   .docx / .pdf   Markdown (headings, lists, checkboxes, tables, bold, quotes).
           A .pdf may also be a complete HTML page with its own CSS.
   .pptx   Markdown, one slide per "# Title". Bullets, one table, a chart block,
@@ -106,6 +108,7 @@ def xlsx(dest: Path, text: str) -> str | None:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.properties import PageSetupProperties
 
     accent, text = _accent(text)
     wb = Workbook()
@@ -120,7 +123,14 @@ def xlsx(dest: Path, text: str) -> str | None:
                 blocks.append(("Sheet1", []))
             blocks[-1][1].append(line)
     thin = Side(style="thin", color="D5DAE1")
+    charts, problems = [], []
     for title, lines in blocks:
+        # Chart lines are instructions, not rows: taken out first, so the cell
+        # references everywhere else stay what the writer counted.
+        asked = [ln for ln in lines if re.match(r"(?i)^\s*chart\s*:", ln)]
+        wanted = [m for m in (_CHART.match(ln) for ln in asked) if m]
+        problems += [f"this chart line was not understood: {ln.strip()[:80]}" for ln in asked if not _CHART.match(ln)]
+        lines = [ln for ln in lines if ln not in asked]
         ws = wb.create_sheet(re.sub(r"[\[\]:*?/\\]", " ", title)[:31] or "Sheet")
         ws.sheet_view.showGridLines = False
         rows = [_split(ln) for ln in "\n".join(lines).strip("\n").split("\n")]
@@ -171,6 +181,8 @@ def xlsx(dest: Path, text: str) -> str | None:
                 for c, raw in enumerate(row, 1):
                     if raw.strip().startswith("=") and not header:
                         up = next((ws.cell(u, c).number_format for u in range(r - 1, 0, -1) if ws.cell(u, c).number_format != "General"), None)
+                        if up is None and isinstance(ws.cell(r - 1, c).value, (int, float)):
+                            up = "#,##0" if isinstance(ws.cell(r - 1, c).value, int) else "#,##0.00"    # a plain count stays a count
                         ws.cell(r, c).number_format = "0.0%" if c in percent else up or next(
                             (ws.cell(r, k).number_format for k in range(c - 1, 0, -1) if ws.cell(r, k).number_format not in ("General", "0.0%", "0%")), "#,##0.##")
                 header = False
@@ -178,10 +190,82 @@ def xlsx(dest: Path, text: str) -> str | None:
             ws.column_dimensions[get_column_letter(c)].width = w
         first = next((i for i, row in enumerate(rows, 1) if len([x for x in row if x.strip()]) > 1), 1)
         ws.freeze_panes = ws.cell(first + 1, 1)
+        ws.page_setup.orientation = "landscape" if wanted or sum(widths.values()) > 95 else "portrait"
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, (1 if wanted and len(rows) < 50 else 0)
+        ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+        charts.append((ws, wanted))
     if not wb.sheetnames:
         wb.create_sheet("Sheet1")
+    for ws, wanted in charts:
+        for n, m in enumerate(wanted):
+            problem = _add_chart(wb, ws, n, m, accent)
+            if problem:
+                problems.append(problem)
     wb.save(dest)
-    return _recalculate(dest) if "=" in text else None
+    if "=" in text:
+        problems.append(_recalculate(dest))
+    return "; ".join(p for p in problems if p) or None
+
+
+_CHART = re.compile(r"^\s*chart\s*:\s*(column|bar|line|pie)\s*,\s*(.+?)\s*,\s*([^,]+?\d)\s*,\s*(.+?)\s*$", re.I)
+_REF = re.compile(r"^(?:'?([^'!]+)'?!)?\$?([A-Z]{1,2})\$?(\d+)\s*:\s*\$?([A-Z]{1,2})\$?(\d+)$", re.I)
+_PALETTE = ("C2542D", "5B8C7B", "D9A441", "7A5C8E", "6B7280")
+
+
+def _add_chart(wb, ws, n: int, m, accent: str) -> str | None:
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+    from openpyxl.chart.label import DataLabelList
+    from openpyxl.drawing.line import LineProperties
+    from openpyxl.utils import column_index_from_string, get_column_letter
+
+    kind, title = m[1].lower(), m[2]
+
+    def ref(text: str):
+        r = _REF.match(text.strip())
+        if not r or (r[1] and r[1] not in wb.sheetnames):
+            return None
+        return Reference(wb[r[1]] if r[1] else ws, min_col=column_index_from_string(r[2].upper()), min_row=int(r[3]),
+                         max_col=column_index_from_string(r[4].upper()), max_row=int(r[5]))
+
+    labels, series = ref(m[3]), [ref(x) for x in m[4].split(",")]
+    if labels is None or not series or any(s is None for s in series):
+        return f'the chart "{title}" was skipped: give ranges like A2:A13, B1:B13'
+    chart = {"line": LineChart, "pie": PieChart}.get(kind, BarChart)()
+    if kind in ("bar", "column"):
+        chart.type = "bar" if kind == "bar" else "col"
+        chart.gapWidth = 60
+    long = labels.max_row - labels.min_row + 1
+    for s in series:
+        # With a heading the range is one row longer than its labels.
+        chart.add_data(s, titles_from_data=(s.max_row - s.min_row + 1) > long)
+    chart.set_categories(labels)
+    chart.title, chart.height, chart.width = title, 8.5, 17
+    if kind == "pie":
+        chart.dataLabels = DataLabelList()
+        chart.dataLabels.showPercent, chart.dataLabels.showSerName, chart.dataLabels.showVal = True, False, False
+        chart.dataLabels.showCatName = chart.dataLabels.showLegendKey = False
+        from openpyxl.chart.series import DataPoint
+
+        for k in range(min(long, 12)):
+            point = DataPoint(idx=k)
+            point.graphicalProperties.solidFill = (accent, *_PALETTE)[k % (len(_PALETTE) + 1)]
+            chart.series[0].dPt.append(point)
+    else:
+        from openpyxl.chart.shapes import GraphicalProperties
+
+        chart.y_axis.majorGridlines.spPr = GraphicalProperties(ln=LineProperties(solidFill="E3E7EC"))
+        chart.x_axis.delete = chart.y_axis.delete = False      # newer Excel hides them otherwise
+        if len(chart.series) == 1:
+            chart.legend = None
+        else:
+            chart.legend.position = "b"
+        for s, colour in zip(chart.series, (accent, *_PALETTE)):
+            if kind == "line":
+                s.graphicalProperties.line.solidFill, s.graphicalProperties.line.width, s.smooth = colour, 28000, False
+            else:
+                s.graphicalProperties.solidFill = colour
+    ws.add_chart(chart, f"{get_column_letter(ws.max_column + 2)}{2 + n * 19}")
+    return None
 
 
 def _recalculate(dest: Path) -> str | None:

@@ -142,3 +142,10 @@ def test_ranges_of_numbers_amounts_and_times_stay_ranges():
     assert "$270-280" in out and "Nov 22-23" in out and "$5.45-6.60" in out and ". 280" not in out
     out = auto.polish_reply("Open 9am – 5pm, costs ₹500–₹700 or 10%–15%.")
     assert "9am-5pm" in out and "₹500-₹700" in out and "10%-15%" in out
+
+
+def test_spans_of_days_months_and_times_stay_spans():
+    from orchestrator.humanise import auto
+
+    assert auto.polish_reply("Open Mon \u2013 Fri, 9am \u2013 5pm") == "Open Mon-Fri, 9am-5pm"
+    assert "Jan-Dec 2026" in auto.polish_reply("Table for Jan \u2013 Dec 2026")

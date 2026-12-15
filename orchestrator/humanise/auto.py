@@ -96,7 +96,7 @@ def polish(text: str) -> str:
         parts = _KEEP.split(text)            # code, links and table rows are left as written
         for i in range(0, len(parts), 2):
             if parts[i]:
-                parts[i] = _RANGE.sub(r"\1-", parts[i])
+                parts[i] = _SPAN.sub(r"\1\2-", _RANGE.sub(r"\1-", parts[i]))
         text = "".join(p for p in parts if p is not None)
         out, _ctx, _masked = _run_stage1(text, "standard", 0, _RULES_ON, _rules(), True)
     except Exception:
@@ -116,10 +116,16 @@ _NUM_RANGE = re.compile(r"(?<=\d)\s?[\u2013\u2014]\s?(?=\d)")
 _DASH = re.compile(r"\s*[\u2014\u2013]\s*|\s+--\s+")
 
 
+# "Mon - Fri", "Jan - Dec 2026", "9am - 5pm": a span, not a pause.
+_SPAN_WORD = (r"(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*"
+              r"|\d{1,2}(?::\d{2})?\s?[ap]\.?m\.?|\d{1,2}(?:st|nd|rd|th)?\s[a-z]{3,9}|[a-z]")
+_SPAN = re.compile(rf"\b({_SPAN_WORD})((?:\s\d{{1,4}})?)\s?[\u2013\u2014]\s?(?=(?:{_SPAN_WORD})\b)", re.IGNORECASE)
+
+
 def _sweep_line(line: str, after_kept: bool = False) -> str:
     """`after_kept`: this text continues a line right after a link or code
     span, so a dash at its very start joins two parts of one sentence."""
-    line = _NUM_RANGE.sub("-", line)
+    line = _SPAN.sub(r"\1\2-", _NUM_RANGE.sub("-", line))
     out, pos = [], 0
     for m in _DASH.finditer(line):
         before, after = line[pos:m.start()], line[m.end():]

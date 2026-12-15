@@ -229,7 +229,7 @@ register(Tool(
         "spreadsheets, slides, checklists, letters, notes. It does the layout; do not write a script for "
         "these. Formats by extension: "
         ".xlsx = CSV text, each sheet starting with a line '## Sheet: Name'; a lone cell on a line is a title, a blank "
-        "line starts a new table (its first row is the header), cells starting with = are live formulas (count rows from "
+        "line starts a new table (its first row is the header), a line 'Chart: column, Title, A2:A13, B1:B13' draws a chart beside the data (column, bar, line or pie; label cells, then each series including its heading; chart lines don't count as rows); cells starting with = are live formulas (count rows from "
         "the top of the sheet, blank and title lines included), and money like ₹60,000, percents and dates become real "
         "values; quote any text or money cell that has a comma in it, but write formulas bare: =IF(D4<0,\"Owes\",\"Gets back\"). "
         ".pptx = Markdown, one slide per '# Title' (the first is the cover: title plus a line or two); short bullets, a "
