@@ -133,11 +133,12 @@ def _opener() -> urllib.request.OpenerDirector:
 
 
 def fetch_bytes(url: str, *, timeout: float = 20, max_bytes: int = MAX_BYTES_DEFAULT,
-                headers: dict | None = None, enforce: bool | None = None) -> bytes:
-    """GET `url`. With the restriction on, a private address raises Refused.
-    With it off this is an ordinary capped GET."""
+                headers: dict | None = None, enforce: bool | None = None,
+                method: str | None = None, data: bytes | None = None) -> bytes:
+    """GET `url` (or send `data` with `method`). With the restriction on, a
+    private address raises Refused. With it off this is an ordinary capped request."""
     enforce = applies() if enforce is None else enforce
-    req = urllib.request.Request(url, headers=headers or {})
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     if not enforce:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (owner / development)
             return resp.read(max_bytes)

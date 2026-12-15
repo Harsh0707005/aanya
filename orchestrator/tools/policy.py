@@ -89,7 +89,7 @@ _PLATFORM = {
     "schedule_task", "list_schedules", "cancel_schedule", "update_schedule",
     "save_workflow", "list_workflows", "forget_workflow", "run_workflow",
     # public-service lookups
-    "web_search", "wikipedia_revision", "currency_converter", "base64_codec", "humanise",
+    "web_search", "lookup", "wikipedia_revision", "currency_converter", "base64_codec", "humanise",
     # model-side helpers
     "consult", "get_tool_schema",
     # polls a check command — for non-owners each poll is routed to THEIR device
