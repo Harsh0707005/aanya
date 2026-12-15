@@ -109,7 +109,7 @@ def _make_image(prompt: str, images: list[str] | None = None, shape: str = "squa
 
     folder = user_workspace.subdir("out") if user_workspace.confined() else Path("~/Documents/aanya/media").expanduser()
     folder.mkdir(parents=True, exist_ok=True)
-    stem = Path(filename or "").stem or "_".join(prompt.split()[:5])
+    stem = "_".join((Path(filename or "").stem or " ".join(prompt.split()[:5])).split())
     saved = []
     for item in result.data or []:
         if item.b64_json:

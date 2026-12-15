@@ -189,11 +189,33 @@ def _extract_pdf_text(path: Path) -> str:
         return f"(could not extract PDF text: {exc})"
 
 
+def _shrunk(path: Path) -> bytes:
+    """The picture, no larger than needed to read it: a phone photo is often
+    5 to 12 MB, which is slow to send and over the limit for nothing gained."""
+    data = path.read_bytes()
+    if len(data) <= 1_500_000:
+        return data
+    try:
+        import io
+
+        from PIL import Image, ImageOps
+
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        img.thumbnail((1800, 1800))
+        out = io.BytesIO()
+
+        img.convert("RGB").save(out, "JPEG", quality=88)
+        small = out.getvalue()
+        return small if len(small) < len(data) else data
+    except Exception:  # noqa: BLE001 — send it as it is
+        return data
+
+
 def _describe_image(path: Path, filename: str) -> str:
     try:
         from .vision import analyze
 
-        data = path.read_bytes()
+        data = _shrunk(path)
         if len(data) > 8 * 1024 * 1024:
             return (
                 f"(Image attached: {filename}, {len(data):,} bytes — too large for "
@@ -238,6 +260,16 @@ def _attachment_body(meta: dict) -> str:
 
     if ct == "application/pdf" or Path(filename).suffix.lower() == ".pdf":
         return _extract_pdf_text(path)
+
+    from . import office_read
+
+    suffix = Path(filename).suffix.lower()
+    if suffix in (".csv", ".tsv"):
+        facts = office_read.csv_facts(path)
+        return (facts + "\n\n" if facts else "") + _read_text_file(path)
+    office = office_read.read(path, filename)
+    if office is not None:
+        return _truncate(office)
 
     if _is_text_like(ct, filename):
         return _read_text_file(path)

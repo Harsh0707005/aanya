@@ -168,6 +168,8 @@ _MEDIA_PATH_RE = re.compile(
 # open is no delivery.
 _DOC_PATH_RE = re.compile(
     r"(?<![\w/])((?:~|/)[^\s`'\"<>()\[\]{}|]+\.(?:pdf|xlsx?|csv|docx?|pptx?|zip|mp3|m4a|wav))(?![\w])", re.IGNORECASE)
+_SPACED_PATH_RE = re.compile(
+    r"(?:^[\-*\s]*|`)((?:~|/)[^`\n]+?\.(?:" + "|".join(_MEDIA_EXTS) + r"))(?=`|\s*$|\s*\()", re.IGNORECASE | re.MULTILINE)
 _MAX_AUTO_PER_RUN = 12
 _MTIME_SLACK_SECONDS = 5.0
 
@@ -195,7 +197,10 @@ def attach_media_paths(text: str, *, key: str | None = None) -> list[dict]:
     seen = _SEEN.setdefault(key, set())
     added: list[dict] = []
     home = _shared_workspace()
-    for raw in _MEDIA_PATH_RE.findall(text) + (_DOC_PATH_RE.findall(text) if home else []):
+    named = _MEDIA_PATH_RE.findall(text) + (_DOC_PATH_RE.findall(text) if home else [])
+    # A name with spaces in it: whole when alone on its line or in backticks.
+    named += [p for p in _SPACED_PATH_RE.findall(text) if " " in p]
+    for raw in named:
         if len(seen) >= _MAX_AUTO_PER_RUN:
             break
         candidate = raw.rstrip(".,;:")
