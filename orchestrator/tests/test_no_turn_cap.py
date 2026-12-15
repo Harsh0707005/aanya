@@ -58,6 +58,7 @@ def _run(provider, source="task:t1:x"):
 
 
 def test_a_long_run_is_not_cut_off(hermetic, monkeypatch):
+    monkeypatch.setattr(core._LookupNudge, "due", lambda self: False)   # its one extra turn is tested elsewhere
     checks = []
     monkeypatch.setattr(core, "_check_progress", lambda *a, **k: checks.append(k["turns_used"]) or ("progress", ""))
     provider = _Worker(150)

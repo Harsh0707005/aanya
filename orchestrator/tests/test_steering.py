@@ -326,7 +326,7 @@ def test_manager_quick_calls_are_bounded(monkeypatch):
     ran = []
     monkeypatch.setattr(core, "execute", lambda name, args, cancel_event=None: (ran.append(name), "ok")[1])
     call = lambda tool, **a: ToolCall(id="x", name=tool, arguments=a)  # noqa: E731
-    tok = core._quick_left.set([2])
+    tok = core._quick_left.set([2, 3])
     try:
         assert core._execute_call(call("everyday", action="weather")) == "ok"
         assert core._execute_call(call("lookup", action="run", name="a")) == "ok"
@@ -334,7 +334,7 @@ def test_manager_quick_calls_are_bounded(monkeypatch):
         core._quick_left.get()[0] = 5
         assert "background task" in core._execute_call(call("lookup", action="save"))   # not instant by nature
         assert "background task" in core._execute_call(call("lookup", action="probe", url="x"))
-        monkeypatch.setattr(core, "_QUICK_SECONDS", 0.2)
+        monkeypatch.setitem(core._QUICK_RULES, "everyday", (None, 0.2))
         monkeypatch.setattr(core, "execute", lambda *a, **k: time.sleep(1.5) or "late")
         t0 = time.time()
         assert "taking longer" in core._execute_call(call("everyday", action="news"))
@@ -348,5 +348,46 @@ def test_manager_quick_calls_are_bounded(monkeypatch):
 
 def test_manager_is_offered_the_quick_tools_and_workers_never_inherit_the_limit():
     from orchestrator import core
-    assert core.MANAGER_QUICK_TOOLS == {"lookup", "everyday"}
+    assert {"lookup", "everyday", "web_search", "schedule_task"} <= core.MANAGER_QUICK_TOOLS
+    assert not core.MANAGER_QUICK_TOOLS & {"run_shell", "terminal", "composio_multi_execute_tool", "cursor_agent"}
     assert core._quick_left.get() is None
+
+
+def test_a_fourth_search_is_research_for_a_worker(monkeypatch):
+    from orchestrator import core
+    from orchestrator.providers.base import ToolCall
+
+    monkeypatch.setattr(core, "execute", lambda *a, **k: "results")
+    tok = core._quick_left.set([6, 3])
+    try:
+        got = [core._execute_call(ToolCall(id="x", name="web_search", arguments={"query": "q"})) for _ in range(4)]
+        assert got[:3] == ["results"] * 3 and "start_task" in got[3]
+        assert "start_task" in core._execute_call(ToolCall(id="x", name="app_accounts", arguments={"action": "disconnect"}))
+    finally:
+        core._quick_left.reset(tok)
+
+
+def test_one_call_at_a_time_is_pointed_out_once_then_left_alone():
+    from orchestrator import core
+    from orchestrator.providers.base import ToolCall
+
+    one = [ToolCall(id="x", name="workspace_shell", arguments={})]
+    n = core._BatchNudge()
+    notes = [n.step(one) for _ in range(30)]
+    assert [i for i, x in enumerate(notes) if x] == [6]
+    m = core._BatchNudge()
+    assert not any(m.step(one if i % 3 else one * 3) for i in range(20))
+    assert not any(core._BatchNudge().step([ToolCall(id="x", name="cursor_agent", arguments={})]) for _ in range(9))
+
+
+def test_a_plain_answer_is_not_held_up_by_the_claim_check(monkeypatch):
+    from orchestrator import config, core
+
+    asked = []
+    monkeypatch.setattr(config, "provider_for_role", lambda r: asked.append(r) or (_ for _ in ()).throw(RuntimeError()))
+    for plain in ("Hey! What can I help you with?", "Argentina won the 2022 World Cup.", "144", "UPI moves money bank to bank."):
+        assert core._claims_unbacked_action(plain) is False
+    assert not asked
+    for claim in ("I've sent the email.", "On it, checking now.", "Your reminder is scheduled.", "Pulling that up, back in a moment."):
+        core._claims_unbacked_action(claim)
+    assert len(asked) == 4

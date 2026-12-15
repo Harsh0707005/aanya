@@ -20,6 +20,7 @@ that path to the user — never invent one.
 
 from __future__ import annotations
 
+import contextvars
 import tempfile
 from pathlib import Path
 
@@ -85,7 +86,7 @@ def _make_file(filename: str, content: str, path: str | None = None) -> str:
             f"Created '{meta['filename']}' and attached it to this message — it will be "
             f"sent to the user (kept at {dest} in your working folder if you need it again). "
             "Tell them it's ready and attached here; do not quote that path and do not paste "
-            "the file's full contents into your reply."
+            "the file's full contents into your reply." + _note()
         )
     if deployment.is_production():
         dest = Path(tempfile.mkdtemp(prefix="aanya_make_")) / base
@@ -98,7 +99,7 @@ def _make_file(filename: str, content: str, path: str | None = None) -> str:
         return (
             f"Created '{meta['filename']}' and attached it to this message — it will be "
             "sent to the user. Tell them it's ready and attached here; do not paste the "
-            "file's full contents into your reply."
+            "file's full contents into your reply." + _note()
         )
 
     # Owner's own machine: write a real file at a real, reportable path.
@@ -116,16 +117,40 @@ def _make_file(filename: str, content: str, path: str | None = None) -> str:
     return (
         f"Saved the file to {disp} and attached it to this message. Tell the user it's "
         f"ready and give them the path `{disp}` in backticks so they can open it. Do not "
-        "paste the file's full contents into your reply."
+        "paste the file's full contents into your reply." + _note()
     )
+
+
+# What a person should not be sent without a second look (a formula that gives an error).
+_PROBLEM: contextvars.ContextVar[str] = contextvars.ContextVar("make_file_problem", default="")
+
+
+def _note() -> str:
+    p = _PROBLEM.get()
+    return f" CHECK: {p}. Fix it and make the file again before you answer." if p else ""
 
 
 def _write(dest: Path, content: str) -> bool:
     """Write content to dest, picking PDF vs text by extension. Returns whether
     a non-empty file now exists. A PDF that can't be built falls back to .txt."""
     ext = dest.suffix.lower()
+    _PROBLEM.set("")
     try:
+        if ext in (".xlsx", ".docx", ".pptx"):
+            from .. import docs_maker
+
+            problem = getattr(docs_maker, ext[1:])(dest, content)
+            if ext == ".xlsx" and problem:
+                _PROBLEM.set(problem)
+            return dest.is_file() and dest.stat().st_size > 0
         if ext == ".pdf":
+            from .. import docs_maker
+
+            try:
+                if docs_maker.pdf(dest, content):
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                _PROBLEM.set(f"the designed layout failed ({type(exc).__name__}), so this is a plain one")
             if _write_pdf(dest, content):
                 return True
             dest = dest.with_suffix(".txt")  # fall back to plain text
@@ -195,9 +220,20 @@ def _write_pdf(dest: Path, content: str) -> bool:
 register(Tool(
     name="make_file",
     description=(
-        "Create a file from text you write, save it to disk, and attach it to send to the "
-        "user — a note, list, summary, or small document. Supports .txt, .md, .csv, .json, "
-        ".html and a simple .pdf. Use it when the user asks you to write something down, make "
+        "Create a finished file from text you write and attach it for the user, in ONE call: documents, "
+        "spreadsheets, slides, checklists, letters, notes. It does the layout; do not write a script for "
+        "these. Formats by extension: "
+        ".xlsx = CSV text, each sheet starting with a line '## Sheet: Name'; a lone cell on a line is a title, a blank "
+        "line starts a new table (its first row is the header), cells starting with = are live formulas (count rows from "
+        "the top of the sheet, blank and title lines included), and money like ₹60,000, percents and dates become real "
+        "values; quote any cell that has a comma in it. "
+        ".pptx = Markdown, one slide per '# Title' (the first is the cover: title plus a line or two); short bullets, a "
+        "| table |, a chart as a ```chart bar (or line, pie) block of CSV rows with a header, and a last line 'Notes: ...' "
+        "for the speaker. "
+        ".docx and .pdf = Markdown (headings, lists, '- [ ]' checkboxes, tables, bold, quotes); a .pdf may instead be a "
+        "complete HTML page with its own CSS when a special design is wanted. An optional first line 'accent: 1F7A6D' "
+        "sets the colour; pick one that suits the subject. All scripts and ₹ print correctly. "
+        "Also .txt, .md, .csv, .json, .html as they are. Use it when the user asks you to write something down, make "
         "a note, or save/send a document or report. Pass `path` when the user names where it "
         "should go (a folder or a full file path) — it is written exactly there; otherwise it "
         "goes to ~/Documents/aanya/documents/. The tool returns the real path it wrote — give "
@@ -207,7 +243,7 @@ register(Tool(
     parameters={
         "type": "object",
         "properties": {
-            "filename": {"type": "string", "description": "File name with extension, e.g. 'grocery-list.md' or 'summary.pdf'."},
+            "filename": {"type": "string", "description": "File name with extension, e.g. 'budget.xlsx', 'deck.pptx' or 'summary.pdf'."},
             "content": {"type": "string", "description": "The full text/body of the file."},
             "path": {"type": "string", "description": "Optional destination: a folder (e.g. '~/Documents/aanya/reports') or a full file path. Use it when the user says where to put the file. If omitted, the file goes to ~/Documents/aanya/documents/."},
         },

@@ -97,6 +97,15 @@ def test_others_get_whole_sentences_and_nothing_after_a_risky_one():
         out += p.feed({"type": "reply_delta", "text": piece})
     shown = "".join(e["text"] for e in out)
     assert shown == "Your train leaves at 8pm. "
+    # An ordinary sentence flows while it is being written, a few words behind.
+    p.feed({"type": "reply_start"})
+    flow = [p.feed({"type": "reply_delta", "text": w + " "}) for w in "Argentina won the 2022 World Cup, beating France on penalties after".split()]
+    first = next(i for i, e in enumerate(flow) if e)
+    assert first < 8 and "".join(e["text"] for x in flow for e in x).startswith("Argentina won the")
+    # A product name is spotted before any of its sentence beyond the safe part is shown.
+    p.feed({"type": "reply_start"})
+    seen = "".join(e["text"] for w in "The page was fetched and then Cursor wrote the fix. Done. ".split(" ") for e in p.feed({"type": "reply_delta", "text": w + " "}))
+    assert "Cursor" not in seen and "Cur" not in seen
     # A new model call starts clean.
     p.feed({"type": "reply_start"})
     assert p.feed({"type": "reply_delta", "text": "All done.\n"}) == [{"type": "reply_delta", "text": "All done.\n"}]

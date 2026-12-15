@@ -171,7 +171,7 @@ _JUDGMENT_MODELS = {
 # Cheap model per provider for utility work.
 _UTILITY_MODELS = {
     "deepseek": ("AANYA_UTILITY_MODEL_DEEPSEEK", "deepseek-v4-flash"),
-    "openai": ("AANYA_UTILITY_MODEL_OPENAI", "gpt-5-mini"),
+    "openai": ("AANYA_UTILITY_MODEL_OPENAI", "gpt-5.4-mini"),
     "gemini": ("AANYA_UTILITY_MODEL_GEMINI", None),  # GEMINI_MODEL is already a flash
     "claude": ("AANYA_UTILITY_MODEL_CLAUDE", "claude-haiku-4-5-20251001"),
 }

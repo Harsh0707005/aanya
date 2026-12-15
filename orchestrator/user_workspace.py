@@ -169,6 +169,9 @@ def prompt_block(user_id=None) -> str:
         "and cannot see anything outside it. A file that exists only on the person's own "
         "computer is brought over with fetch_from_device(path) before an agent can work on it; "
         "a finished file is handed back with send_file (it appears in the chat) or "
-        "save_to_device (written onto their computer). Never quote this server path to the "
+        "save_to_device (written onto their computer). Ordinary documents, sheets and decks take one "
+        "make_file call. For custom work the shell's python3 already has openpyxl, python-docx, python-pptx, "
+        "pandas, matplotlib, reportlab, weasyprint, Pillow, pypdf and beautifulsoup4, with soffice, pdftoppm and "
+        "ffmpeg beside it; nothing needs installing. Never quote this server path to the "
         "person; describe files by name."
     )

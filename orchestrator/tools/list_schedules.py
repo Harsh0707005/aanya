@@ -8,9 +8,12 @@ def _list_schedules() -> str:
     rows = store.all_schedules()
     if not rows:
         return "No scheduled tasks."
+    from .. import user_time
+
+    tz = user_time.tz()
     lines = []
     for r in rows:
-        when = r["next_run_at"].strftime("%a %d %b %H:%M %Z") if r["next_run_at"] else "—"
+        when = r["next_run_at"].astimezone(tz).strftime("%a %d %b %H:%M %Z") if r["next_run_at"] else "—"
         state = "" if r["enabled"] else " (finished/disabled)"
         line = (
             f"#{r['id']}: \"{r['title']}\" — {r['cadence']}, next run {when}{state}. "
@@ -18,7 +21,7 @@ def _list_schedules() -> str:
         )
         pre = r.get("precheck")
         if pre:
-            fmt = lambda d: d.strftime("%a %d %b %H:%M") if d else "never"
+            fmt = lambda d: d.astimezone(tz).strftime("%a %d %b %H:%M") if d else "never"
             line += (
                 f" [{_spec.describe_precheck(pre)}; last checked {fmt(r.get('last_check_at'))}, "
                 f"last fired {fmt(r.get('last_fired_at'))}"

@@ -561,13 +561,22 @@ def scrub_input_event(event: dict) -> dict:
 _PREVIEW_BREAK = re.compile(r"\n|(?<=[.!?:])\s")
 
 
+# A sentence with any of these could turn into one about how she works, so it
+# is judged whole. Everything else (most of what people ask for) can flow.
+_WAIT_WHOLE = re.compile(
+    r"\b(i|i'm|i've|i'll|i'd|my|me|myself|we|our|us|aanya|assistant|ai|bot|llms?|models?|tools?|prompts?|instructions?|"
+    r"system|worker|agent|helper|background|built|powered|provider|server|api|integration|developed|trained|hood)\b", re.I)
+_LAG_CHARS = 22        # a name that must not be shown is spotted before it is released
+
+
 class ReplyPreview:
     """Turns the model's raw text pieces into what may be shown early.
 
     For the owner every piece passes straight through. For anyone else the
-    text is released a sentence (or line) at a time, and only while nothing in
-    it could be about how aanya is built: the first sentence that might be is
-    held back together with everything after it in that model call, and the
+    text is released word by word, a few words behind the writing, and only
+    while nothing in it could be about how aanya is built. A sentence that
+    speaks about herself or about tools and models waits until it is complete;
+    the first one that might give something away is held back together with everything after it in that model call, and the
     person simply sees the rest when the finished, checked answer arrives.
     Holding back costs smoothness, never correctness, so the check here is
     deliberately broad and never asks a model."""
@@ -597,6 +606,11 @@ class ReplyPreview:
         cut = None
         for m in _PREVIEW_BREAK.finditer(self._buf):
             cut = m.end()
+        rest = self._buf[cut or 0:]
+        if len(rest) > _LAG_CHARS and not _WAIT_WHOLE.search(rest) and self._ok(rest):
+            space = rest.rfind(" ", 0, len(rest) - _LAG_CHARS)
+            if space > 0:
+                cut = (cut or 0) + space + 1
         if cut is None:
             return []
         ready, self._buf = self._buf[:cut], self._buf[cut:]

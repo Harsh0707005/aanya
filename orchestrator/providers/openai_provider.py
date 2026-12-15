@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 
 from openai import OpenAI
 
@@ -196,6 +197,49 @@ def _takes_reasoning_effort(model: str) -> bool:
     return m.startswith("gpt-5") or bool(re.match(r"^o\d", m))
 
 
+# Models to use when the configured one has been retired (the API answers 404).
+# OpenAI retires dated names on a schedule; without this the whole provider is
+# dead as a backup until someone edits a setting (it was, for a credit outage).
+_REPLACEMENTS = ("gpt-5.4-mini", "gpt-4.1-mini", "gpt-4o-mini")
+_retired: dict[str, str] = {}          # configured name -> the one that works
+_no_effort: set[str] = set()           # models that refuse reasoning_effort (with tools)
+
+
+def _is_retired(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) == 404 and "model" in str(exc).lower()
+
+
+def _call_adapting(call, model: str, kwargs: dict):
+    """Run ``call(model, kwargs)``, repairing the two refusals that are about
+    the model's name or options, not about the request."""
+    model = _retired.get(model, model)
+    if model in _no_effort and kwargs.get("tools"):
+        kwargs = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
+    try:
+        return call(model, kwargs)
+    except Exception as exc:
+        text = str(exc)
+        if getattr(exc, "status_code", None) == 400 and "reasoning_effort" in text and "reasoning_effort" in kwargs:
+            _no_effort.add(model)
+            return call(model, {k: v for k, v in kwargs.items() if k != "reasoning_effort"})
+        if not _is_retired(exc):
+            raise
+        kwargs = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
+        for alt in _REPLACEMENTS:
+            if alt == model:
+                continue
+            try:
+                out = call(alt, kwargs)
+            except Exception as again:
+                if _is_retired(again):
+                    continue
+                raise
+            _retired[model] = alt
+            print(f"[openai] {model} has been retired; using {alt} instead (set OPENAI_MODEL)", file=sys.stderr)
+            return out
+        raise
+
+
 class OpenAIProvider(ModelProvider):
     def __init__(self, model: str | None = None) -> None:  # noqa: D107
         api_key = os.environ.get("OPENAI_API_KEY")
@@ -233,16 +277,16 @@ class OpenAIProvider(ModelProvider):
 
         sink = _hints.current_sink()
         if sink is not None:
-            return stream_chat(self._client, self._model, openai_messages, kwargs, sink, _tool_call)
+            return _call_adapting(
+                lambda m, kw: stream_chat(self._client, m, openai_messages, kw, sink, _tool_call),
+                self._model, kwargs)
 
         _t = _hints.request_timeout.get()
         if _t:
             kwargs["timeout"] = _t
-        result = self._client.chat.completions.create(
-            model=self._model,
-            messages=openai_messages,
-            **kwargs,
-        )
+        result = _call_adapting(
+            lambda m, kw: self._client.chat.completions.create(model=m, messages=openai_messages, **kw),
+            self._model, kwargs)
 
         choice = result.choices[0]
         tool_calls = [

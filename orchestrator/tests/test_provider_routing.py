@@ -186,6 +186,7 @@ def routing_env(monkeypatch):
             return providers[self._label]
 
     monkeypatch.setenv("MODEL_PROVIDER", "deepseek")
+    monkeypatch.setenv("AANYA_THINKING", "off")   # the think-or-not call is a utility call of its own
     # Judgment routing needs API keys present and a clean health cache so a
     # normal turn deterministically picks the first judgment provider (claude).
     for _k in ("claude", "openai", "deepseek", "gemini"):

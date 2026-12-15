@@ -3293,6 +3293,13 @@ def main() -> None:
     from . import core as _core
 
     threading.Thread(target=_core.warm_up, name="aanya-warm-up", daemon=True).start()
+    # Which model accounts would answer right now, and an email before the main one runs dry.
+    try:
+        from . import provider_watch
+
+        provider_watch.start_background()
+    except Exception as exc:
+        print(f"[server] provider watch did not start: {exc}", file=sys.stderr, flush=True)
     # Machines whose agent has been silent for a month lose their key.
     def _purge_agents() -> None:
         try:

@@ -150,7 +150,14 @@ apt-get install -y --no-install-recommends \
     git curl ca-certificates gnupg lsb-release rsync \
     ufw \
     libportaudio2 \
-    openssl
+    openssl \
+    poppler-utils fonts-noto-core fonts-noto-color-emoji fonts-liberation \
+    libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
+    libreoffice-calc-nogui libreoffice-impress-nogui libreoffice-writer-nogui
+# What people's own scripts use in the sandbox (it sees /usr read-only): without these every
+# spreadsheet or deck was assembled by hand from raw XML.
+pip3 install --break-system-packages -q openpyxl python-docx python-pptx matplotlib pandas reportlab \
+    weasyprint markdown pypdf pypdfium2 beautifulsoup4 qrcode || warn "document libraries were not installed"
 log "System packages installed."
 
 # pgvector powers the indexed memory retrieval (a few ms per query instead of

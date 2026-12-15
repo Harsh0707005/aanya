@@ -32,10 +32,22 @@ MANAGER_INLINE_TOOLS = {
 # (a worker hand-off costs 8-10 s for something that takes about a second). Bounded so
 # the manager stays free: a few calls per turn, each cut off after a few seconds. They run
 # in the caller's own request, so nobody else's request waits on them.
-MANAGER_QUICK_TOOLS = {"lookup", "everyday"}
-_QUICK_CALLS_PER_TURN = 3
-_QUICK_SECONDS = 8.0
-_QUICK_LOOKUP_ACTIONS = {"run", "run_many"}
+# Measured as an ordinary user on production (2026-12-15): "remind me at 9", "check my
+# gmail" (not connected), "best biryani near X" each took a worker 8-12 s for one or two
+# calls the manager can make in its own turn.
+#   tool: (the actions allowed here, or None for all; seconds before it is cut off)
+_QUICK_RULES: dict[str, tuple[frozenset | None, float]] = {
+    "everyday": (None, 14.0),
+    "lookup": (frozenset({"run", "run_many"}), 12.0),
+    "web_search": (None, 16.0),
+    "schedule_task": (None, 8.0), "list_schedules": (None, 8.0),
+    "cancel_schedule": (None, 8.0), "update_schedule": (None, 8.0),
+    "app_accounts": (frozenset({"list", "connect"}), 12.0),
+    "make_file": (None, 60.0),       # the writing happened in the call itself; this is the layout
+}
+MANAGER_QUICK_TOOLS = set(_QUICK_RULES)
+_QUICK_CALLS_PER_TURN = 6
+_QUICK_SEARCHES_PER_TURN = 3
 _quick_left: contextvars.ContextVar = contextvars.ContextVar("manager_quick_left", default=None)
 from .tools import all_schemas, execute, load_tools
 from .tools.registry import families as tool_families
@@ -516,13 +528,21 @@ def _execute_call(call, cancel_event=None, excluded=None) -> str:
 def _run_quick(call, cancel_event, left: list) -> str:
     """An instant tool call made by the manager itself. Refused when it is not
     instant by nature, when this turn's few quick calls are used, or when it runs
-    past _QUICK_SECONDS (the call then finishes on its own; the manager moves on)."""
-    if call.name == "lookup" and str((call.arguments or {}).get("action") or "") not in _QUICK_LOOKUP_ACTIONS:
+    past its time limit (the call then finishes on its own; the manager moves on)."""
+    allowed, seconds = _QUICK_RULES[call.name]
+    if call.name == "app_accounts" and str((call.arguments or {}).get("action") or "") not in allowed:
+        return "error: renaming or disconnecting an account is work for a background task (start_task)."
+    if call.name == "lookup" and str((call.arguments or {}).get("action") or "") not in allowed:
         return ("error: saving, probing or changing a lookup is work for a background task. Start one "
                 "(start_task) with the instruction; only running a saved lookup is quick enough to do here.")
     if left[0] <= 0:
         return ("error: you have used this turn's quick calls. If more is needed, put it in start_task "
                 "and tell the person it has started.")
+    if call.name == "web_search":
+        left[1] -= 1
+        if left[1] < 0:
+            return ("error: that is more searching than a quick answer needs. Answer from what you have if it settles "
+                    "the question; if it needs real research, put it in start_task and say it has started.")
     left[0] -= 1
     box: dict = {}
 
@@ -535,9 +555,9 @@ def _run_quick(call, cancel_event, left: list) -> str:
     ctx = contextvars.copy_context()
     th = threading.Thread(target=ctx.run, args=(work,), daemon=True)
     th.start()
-    th.join(_QUICK_SECONDS)
+    th.join(seconds)
     if th.is_alive():
-        return (f"error: that is taking longer than a quick answer allows (over {int(_QUICK_SECONDS)} s). "
+        return (f"error: that is taking longer than a quick answer allows (over {int(seconds)} s). "
                 "Start a background task for it (start_task) and tell the person it has started.")
     return box.get("out", "error: no result")
 
@@ -1007,6 +1027,9 @@ _PERSON_CACHE_TTL_S = 300.0
 
 def forget_person(user_id) -> None:
     """Drop the cached line about one person (their account details changed)."""
+    from . import user_time
+
+    user_time.forget(user_id)
     for key in list(_PERSON_CACHE):
         if str(key) == str(user_id):
             _PERSON_CACHE.pop(key, None)
@@ -1647,7 +1670,7 @@ def run(
     busy_marker.enter()
     # The manager's few instant calls (see MANAGER_QUICK_TOOLS). Set to None for everything
     # else, so a worker started from a manager turn can never inherit the limit.
-    _quick_token = _quick_left.set([_QUICK_CALLS_PER_TURN] if manager else None)
+    _quick_token = _quick_left.set([_QUICK_CALLS_PER_TURN, _QUICK_SEARCHES_PER_TURN] if manager else None)
     # A manager turn that starts background tasks keeps managing them: the
     # tasks join this mission and the supervisor checks in on them.
     from .tasks import supervisor as _supervisor
@@ -1713,8 +1736,42 @@ _WORKER_REPORT_NOTE = (
     "result in one or two sentences. Then say where it lives (the file path, link, branch and "
     "commit, or record you created or changed). Then anything you did not do, could not verify, "
     "or assumed, in a line each. Do not retell the steps you took. Keep it near 150 words unless "
-    "the result itself is long (a document, a list they asked for)."
+    "the result itself is long (a document, a list they asked for).\n"
+    "Someone is waiting, and each of your steps costs several seconds however small it is. So do as much as "
+    "you can in each one: make every call that does not depend on another in the SAME response (all the "
+    "searches, all the files to read, all the pages to fetch), and put a run of shell steps into one script "
+    "that also prints what you need to check it, instead of one command per step. For research, search and "
+    "read pages with web_search, several at once, rather than fetching them one by one in a shell. Stop when "
+    "the result is good; do not polish or re-check what already passed."
 )
+
+
+class _BatchNudge:
+    """Long background runs spent most of their time on round trips: 78% of worker steps on production made
+    a single call (2026-12-15), and a step is about four seconds of waiting before any work happens. After a
+    stretch of single-call steps this says so once, at the moment it matters, and again only much later."""
+
+    _AFTER, _AGAIN = 7, 30
+    _WORTH = {"run_shell", "workspace_shell", "terminal", "remote_shell", "web_search", "read_file", "view_image", "lookup", "everyday"}
+
+    def __init__(self):
+        self.singles = 0
+        self.quiet = 0
+
+    def step(self, calls) -> str | None:
+        self.quiet = max(0, self.quiet - 1)
+        if len(calls) != 1:
+            self.singles = 0
+            return None
+        if calls[0].name not in self._WORTH:
+            return None
+        self.singles += 1
+        if self.singles < self._AFTER or self.quiet:
+            return None
+        self.singles, self.quiet = 0, self._AGAIN
+        return (f"Your last {self._AFTER} steps made one call each, and the person is waiting through every one. Plan the next "
+                "few things together: send independent calls in one response, and write the remaining shell work as one "
+                "script that does it all and prints what you need to check.")
 
 _REPEAT_WARN_AT = 3
 _REPEAT_ABORT_AT = 6
@@ -1733,6 +1790,14 @@ _EMPTY_REPLY_LIMIT = 2
 _UNBACKED_MAX_CHARS = 600
 
 
+# Wording a reply needs before it can be claiming to have done something. Broad on purpose:
+# the model decides; this only spares plain answers a round trip of their own.
+_MAY_CLAIM_ACTION = re.compile(
+    r"\b(i'?m|i am|i'?ve|i have|i'?ll|i will|i just|i went|i already|we'?re|we'?ve|let me|on it|done|all set|right away|one moment|"
+    r"give me a|sending|sent|checking|checked|looking|pulling|fetching|working on|started|starting|scheduled|scheduling|set up|"
+    r"setting|created|creating|booked|posted|saved|updated|deleted|added|kicked|filed|in progress|shortly|in a moment|back (?:to|with))\b", re.I)
+
+
 def _claims_unbacked_action(text: str) -> bool:
     """True when the reply states that something is being done or was done
     (sent, filed, checked, changed...) rather than drafting, asking or planning.
@@ -1740,6 +1805,9 @@ def _claims_unbacked_action(text: str) -> bool:
     text = (text or "").strip()
     if not text or len(text) > _UNBACKED_MAX_CHARS:
         return False
+    other_script = sum(1 for c in text if ord(c) > 0x2ff and c.isalpha()) > 10
+    if not other_script and not _MAY_CLAIM_ACTION.search(text):
+        return False          # a fact, an explanation, a greeting: nothing to check, and the person is waiting
     try:
         from .config import provider_for_role
         from .providers import hints
@@ -2379,6 +2447,7 @@ def _run_loop(
     guard = _HandWorkGuard(profile, worker=_is_worker_source(source))
     remote_nudge = _RemoteSessionNudge()
     lookup_nudge = _LookupNudge()
+    batch_nudge = _BatchNudge() if _is_worker_source(source) else None
     usage_breaker = _UsageErrorBreaker()
     plan_gate = _PlanGate(profile, worker=_is_worker_source(source))
     effort_watch = _effort.EffortWatch(effort_level, worker=_is_worker_source(source))
@@ -2758,6 +2827,10 @@ def _run_loop(
             _status(f"note: {effort_watch.calls} tool calls on a {effort_watch.level} request — nudging toward an answer")
             messages.append(Message(role="user", content=_effort_note))
         _session_note = remote_nudge.take()
+        _batch_note = batch_nudge.step(calls) if batch_nudge is not None else None
+        if _batch_note:
+            _status("note: one call per step for a while, asking for bigger steps")
+            messages.append(Message(role="user", content=_batch_note))
         _lk_note = lookup_nudge.take()
         if _lk_note:
             _status("note: the lookup already answered this — asking for the answer instead of a re-check")

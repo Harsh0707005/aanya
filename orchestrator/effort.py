@@ -141,13 +141,20 @@ _THRESHOLDS = {
 }
 
 
+_DEEP_SEARCHES = (24, 40)
+
+
 class EffortWatch:
     """Counts tool calls in a run that was not asked to go deep and hands back
-    at most two reminders (soft, then firmer). Deep runs are never nudged."""
+    at most two reminders (soft, then firmer). In a deep run only searching is
+    counted, against a much higher limit: asked to research three scooters, one
+    made 98 searches over seven minutes (2026-12-15), most of them long after it
+    could have answered."""
 
     def __init__(self, level: str, worker: bool):
         self.level = level
-        self.limits = _THRESHOLDS.get((level, worker))
+        self.limits = _THRESHOLDS.get((level, worker)) or _DEEP_SEARCHES
+        self.deep = level == DEEP
         self.calls = 0
         self.stage = 0
         self.pending: str | None = None
@@ -157,8 +164,20 @@ class EffortWatch:
             return
         if getattr(call, "name", "") in _BOOKKEEPING:
             return
+        if self.deep and getattr(call, "name", "") != "web_search":
+            return
         self.calls += 1
         soft, firm = self.limits
+        if self.deep:
+            if (self.stage, self.calls >= (soft, firm)[min(self.stage, 1)]) in ((0, True), (1, True)):
+                self.stage += 1
+                self.pending = (
+                    f"Note: {self.calls} searches so far. That is enough for a thorough answer to most questions. "
+                    + ("Work out what is still missing that would change the conclusion, get only that in one more "
+                       "round, then write the result." if self.stage == 1 else
+                       "Stop searching and write the result now, saying plainly what you could not confirm.")
+                )
+            return
         if self.stage == 0 and self.calls >= soft:
             self.stage = 1
             self.pending = (

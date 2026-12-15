@@ -26,7 +26,8 @@ by the next thinking pass.
 The limits, which are the only fixed rules:
 - at most AANYA_INITIATIVE_DAILY_MAX self-started tasks a day (default 2);
 - self-started work can only look things up (see _ALLOWED_TOOLS);
-- every message says where the idea came from;
+- how often she may speak is decided in code (_may_speak): a few notes a day, further apart
+  when they let them pass; what does not fit the moment is kept for the next note;
 - off switch per person (set_enabled) and for the process (AANYA_INITIATIVE).
 
 AANYA_INITIATIVE = all (default: every person) | owner (the owner only) | off.
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS initiatives (
 );
 CREATE INDEX IF NOT EXISTS initiatives_user ON initiatives (user_key, created_at);
 ALTER TABLE initiatives ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'lookup';
+ALTER TABLE initiatives ADD COLUMN IF NOT EXISTS items TEXT;
 CREATE TABLE IF NOT EXISTS initiative_state (
     user_key TEXT PRIMARY KEY,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
@@ -120,8 +122,8 @@ _ALLOWED_TOOLS = frozenset({
 _APP_TOOLS = frozenset({
     "composio_search_tools", "composio_get_tool_schemas", "composio_multi_execute_tool", "app_accounts",
 })
-_APPS_GAP_H = 2.5        # at least this long between two looks at their apps
-_APPS_DAILY_MAX = 8      # and no more than this many looks a day
+_APPS_GAP_H = 3.0        # at least this long between two looks at their apps
+_APPS_DAILY_MAX = 5      # and no more than this many looks a day
 
 _run_lock = threading.Lock()   # one thinking pass at a time in this process
 
@@ -509,6 +511,7 @@ Do two things and answer with one JSON object.
 2. Decide whether to act now. "act" is null unless there is ONE thing worth going to look up for them now, with a real chance of turning up something new or useful that they would thank her for: new openings since they last looked, a place near them that fits a taste, a date or price that has moved, a next step on something they left unfinished.
 - Most of the time the answer is null. Doing nothing is the normal outcome.
 - She can only LOOK THINGS UP (web search and her own notes). Never propose anything that sends, books, buys, posts, messages someone or changes anything.
+- Waiting is not a reason to look. When someone else has to act next (an application was sent, a question was asked), their answer will show up in an ordinary look at the apps; never go to check whether it has come, and never put that in a brief.
 - Do not repeat something she did in the last few days unless there is reason to think it changed. If they ignored her last notes about a topic, leave that topic alone.
 - Never act on something sensitive they did not raise as a want (health, money trouble, relationships, legal matters).
 - Their connected apps are a second reason to act, and need no interest behind them. They connected those apps so that she can keep an eye on them. The APPS section says whether a look is DUE. When it says a look is due, do it: "act" is the apps look, and the usual "mostly null" does not apply (the one exception is a lookup for an interest that is clearly more pressing right now). When it says a look is not due, do not propose one. She looks to see whether anything new there needs them: whatever "needs them" means for that kind of app (something waiting on an answer, something happening soon, something due or overdue, something that changed, broke or was assigned to them). Work out from the app what is worth checking; do not limit yourself to any one kind of app. For this, "act" has "kind": "apps", "interest_id": null, "topic": "connected apps", and a "brief" that names which of the listed apps to read and what to look for in each. She only reads; she never replies, accepts, edits or changes anything there. Do not look in again when the list says she looked very recently, and skip apps where there is plainly nothing to watch.
@@ -516,20 +519,119 @@ Do two things and answer with one JSON object.
 
 Answer with JSON only: {"interests": [...], "act": null or {...}}"""
 
-_JUDGE_SYSTEM = """You are aanya, a personal assistant. You went and looked something up for the person on your own, without being asked. Decide whether what you found is worth their attention, and if so write the note.
+_JUDGE_SYSTEM = """You are aanya. You work for this person, you know them, and you went and looked at something on your own. Decide whether any of it is worth interrupting them for, and write it the way a sharp, easygoing colleague would text them.
 
-Tell them only when there is something concrete and new that they can use: specific openings, places, prices, dates, links or a clear next step. If the search found nothing, nothing new, or only general information they could have guessed, do not tell them.
+You also get WHAT YOU ALREADY TOLD THEM lately, and sometimes THINGS YOU FOUND EARLIER and kept back. Only what is new to THEM counts:
+- Never repeat something you already told them. It is only news again if it changed (a reply came, a date moved, it got worse) or if its deadline is now hours away and you have not reminded them; then say only what changed.
+- Something NOT happening is not news. "Still no reply from X", "nothing new from Y", "your calendar is clear", "GitHub is quiet" never go in a note, not even in passing.
+- Never mention that they did not answer an earlier note, and never ask again what you asked before.
 
-When you were looking in on their own connected apps, the bar is whether it needs THEM, soon: someone waiting on their answer, something starting or due shortly, something that failed or changed and affects them. Routine mail, newsletters, receipts, automatic notices and things already dealt with are not worth a note. If several things qualify, give the most pressing first. Start that note with the thing itself, not with why you looked.
+Worth telling: someone is waiting on an answer from them; something is due or starts soon that they may miss; something broke, changed or was decided that affects them; a concrete find for something they want (a place, a price, an opening, with the link). Not worth telling: routine mail, newsletters, receipts, automatic notices, a meeting already on their calendar with nothing unusual about it, general information they could guess, and anything already dealt with. The test is simple: would they be glad you interrupted them for this, today? If not, "tell" is false. Most looks end in silence, and whole days without a note are normal; there is no quota to fill.
 
-The note, when you write one:
-- starts with why you looked, from the reason given (what they said or did);
-- gives the finds plainly: names, what makes each fit, links as markdown when you have them; at most five;
-- says only what the findings support, and says it if something is uncertain;
-- ends with one short offer of a next step you could take;
-- is a short chat message in the first person, under 120 words, no headings, no dashes used as punctuation, no mention of tools, searches or how you work. Give the one or two best finds in full and name the rest in a line; they can ask for more.
+How to write it:
+- Like a person, not a report. Vary how you start. Get to the thing itself at once. Do not explain why you looked unless it would puzzle them otherwise.
+- Have a view. Say what you would do ("I'd answer Raymund today, it's a one minute test") instead of listing options.
+- Do not end with an offer every time. "closer" is usually empty; use it only for one specific thing you can do for them next.
+- No headings, no dashes as punctuation, no mention of searches, tools, apps you checked or how you work. Say it plainly if something is uncertain, or leave it out.
+- Each separate thing is its own item, at most four, most important first. If there is one thing, write one item.
 
-Answer with JSON only: {"tell": true or false, "message": "the note, or empty"}"""
+Answer with one JSON object only:
+{"tell": true or false,
+ "importance": "now" (they would be annoyed to learn it later than the next hour or two) | "today" | "whenever",
+ "headline": "what it is, in at most six words, as a notification title (e.g. Raymund needs an answer today)",
+ "opener": "one short natural line before the items, or empty when there is one item",
+ "items": [{"key": "a short stable name for this thing, the same one if it comes up again (e.g. gitguardian aanya repo password)", "title": "two to five words", "detail": "one or two short sentences with the specifics", "link": "a url when you have one, else empty"}],
+ "closer": "" }"""
+
+
+# How often she may speak. Looking is cheap and quiet; speaking costs attention.
+_NOTE_GAP_H = {"now": 0.0, "today": 4.0, "whenever": 20.0}   # at least this long since her last note
+_NOTES_PER_DAY = 3
+_TOLD_DAYS = 10
+
+
+def _told_lately() -> list[dict]:
+    """Her recent notes: {when, message, keys, reaction}, newest first."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT finished_at, message, items, reaction FROM initiatives WHERE user_key = %s AND status = 'delivered' "
+                        "AND finished_at > now() - make_interval(days => %s) ORDER BY finished_at DESC LIMIT 14", (_key(), _TOLD_DAYS))
+            return [{"when": r[0], "message": r[1] or "", "keys": [str(i.get("key") or "").lower() for i in _as_items(r[2])],
+                     "reaction": r[3]} for r in cur.fetchall()]
+    except Exception:  # noqa: BLE001
+        return []
+    finally:
+        conn.close()
+
+
+def _as_items(raw) -> list[dict]:
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return []
+    return [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
+
+
+def _held() -> list[dict]:
+    """Finds kept back because it was not the moment, still fresh enough to use."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT items FROM initiatives WHERE user_key = %s AND status = 'held' "
+                        "AND finished_at > now() - interval '3 days' ORDER BY finished_at DESC LIMIT 6", (_key(),))
+            return [i for r in cur.fetchall() for i in _as_items(r[0])]
+    except Exception:  # noqa: BLE001
+        return []
+    finally:
+        conn.close()
+
+
+def _may_speak(importance: str, told: list[dict], now: datetime | None = None) -> tuple[bool, str]:
+    """Whether this is a good moment, given how much she has said lately and
+    whether they have been answering. Kept in code: a model asked "is this worth
+    it?" every two hours says yes far too often."""
+    now = now or _now()
+    ages = [(now - t["when"]).total_seconds() / 3600 for t in told if t.get("when")]
+    today = [h for h in ages if h < 24]
+    if importance == "now":
+        return (True, "") if len(today) < _NOTES_PER_DAY + 2 else (False, "said a lot today already")
+    if len(today) >= _NOTES_PER_DAY:
+        return False, "said enough today"
+    quiet = 0                                  # notes in a row they let pass
+    for t in told:
+        if t["reaction"] == "engaged":
+            break
+        quiet += 1
+    gap = _NOTE_GAP_H.get(importance, 20.0) * (1 if quiet < 2 else 3 if quiet < 5 else 8)
+    if ages and min(ages) < gap:
+        return False, "spoke to them recently"
+    return True, ""
+
+
+def _compose(verdict: dict) -> str:
+    """The note as a chat message: one thing is a couple of sentences, several
+    are a short list with the name of each thing in bold."""
+    items = _as_items(verdict.get("items"))[:4]
+    opener, closer = (" ".join(str(verdict.get(k) or "").split()) for k in ("opener", "closer"))
+    if not items:
+        return str(verdict.get("message") or "").strip()
+
+    def line(i):
+        text = " ".join(str(i.get("detail") or i.get("title") or "").split())
+        link = str(i.get("link") or "").strip()
+        if link.startswith("http") and link not in text:
+            text += f" [Open]({link})"
+        return text
+    if len(items) == 1:
+        body = line(items[0])
+    else:
+        body = "\n".join(f"- **{' '.join(str(i.get('title') or '').split()).rstrip(':.')}**: {line(i)}" for i in items)
+    return "\n\n".join(p for p in (opener, body, closer) if p)
 
 
 def _ask_json(system: str, content: str, role: str = "judgment") -> dict | None:
@@ -582,30 +684,17 @@ def note_timezone(tz: str | None) -> None:
         return
     _tz_seen[key] = tz
     _set_state(tz=tz)
+    from . import user_time
+
+    user_time.forget(user_scope.effective_user_id())
 
 
 def _local_now() -> datetime:
     """Now in the person's own time zone: the one in their profile, else the
     one their device last reported, else the server's."""
-    from zoneinfo import ZoneInfo
+    from . import user_time
 
-    names = []
-    uid = user_scope.current_user_id()
-    if uid is not None and not user_scope.is_owner_identity(uid):
-        try:
-            from . import auth_store
-
-            names.append((auth_store.get_profile(uid) or {}).get("timezone"))
-        except Exception:  # noqa: BLE001
-            pass
-    names.append(get_state().get("tz"))
-    for name in names:
-        if name:
-            try:
-                return datetime.now(ZoneInfo(name))
-            except Exception:  # noqa: BLE001
-                continue
-    return datetime.now().astimezone()
+    return user_time.now()
 
 
 def _person_facts() -> tuple[str, datetime]:
@@ -781,8 +870,8 @@ def deliver(message: str, title: str = "") -> tuple[str | None, int | None]:
 
 def _next_think(active: bool, watching: bool = False) -> datetime:
     """Irregular on purpose: 2-5 hours while there is something to think about,
-    6-12 when there is not, and 1-2.5 when there are connected apps to keep an eye on."""
-    lo, hi = (1.0, 2.5) if watching else (2.0, 5.0) if active else (6.0, 12.0)
+    6-12 when there is not, and 1.5-3.5 when there are connected apps to keep an eye on."""
+    lo, hi = (1.5, 3.5) if watching else (2.0, 5.0) if active else (6.0, 12.0)
     return _now() + timedelta(hours=random.uniform(lo, hi))
 
 
@@ -899,15 +988,45 @@ def _think_locked(state: dict, out: dict, force: bool) -> dict:
         out["reason"] = "the work did not finish"
         return out
     looked_at = "their own connected apps" if kind == "apps" else "the web"
-    verdict = _ask_json(_JUDGE_SYSTEM, f"WHERE YOU LOOKED: {looked_at}\n\nWHY YOU LOOKED: {why}\n\nWHAT YOU SET OUT TO FIND: {act['brief']}\n\n"
-                                       f"WHAT YOU FOUND:\n{result[:12000]}")
-    message = (verdict or {}).get("message") if verdict else ""
-    if not verdict or not verdict.get("tell") or not str(message or "").strip():
+    told, held = _told_lately(), _held()
+    verdict = _ask_json(_JUDGE_SYSTEM, "\n\n".join(p for p in (
+        f"THEIR LOCAL TIME: {local.strftime('%A %d %B %Y, %H:%M')}",
+        f"WHERE YOU LOOKED: {looked_at}", f"WHY YOU LOOKED: {why}", f"WHAT YOU SET OUT TO FIND: {act['brief']}",
+        "WHAT YOU ALREADY TOLD THEM (newest first):\n" + ("\n".join(
+            f"- {_when(t['when'])}: {' '.join(t['message'].split())[:500]}" + (f" [keys: {', '.join(k for k in t['keys'] if k)}]" if any(t['keys']) else "")
+            for t in told) or "(nothing lately)"),
+        ("THINGS YOU FOUND EARLIER AND KEPT BACK (include any still worth it):\n" + "\n".join(
+            f"- {i.get('key')}: {i.get('title')}. {i.get('detail')} {i.get('link') or ''}" for i in held)) if held else "",
+        f"WHAT YOU FOUND:\n{result[:12000]}") if p))
+    if verdict:
+        # The same thing again needs a change behind it; a name already used in the last two days is dropped
+        # whatever the model says, unless it is urgent.
+        recent = {k for t in told if t.get("when") and (_now() - t["when"]).total_seconds() < 48 * 3600 for k in t["keys"] if k}
+        if verdict.get("importance") != "now":
+            fresh = [i for i in _as_items(verdict.get("items")) if str(i.get("key") or "").lower() not in recent]
+            if verdict.get("items") and not fresh:
+                verdict["tell"] = False
+            verdict["items"] = fresh
+    message = _compose(verdict) if verdict else ""
+    if not verdict or not verdict.get("tell") or not message:
         _record_finish(initiative_id, "silent", result, None, None)
         out["reason"] = "found nothing worth telling"
         return out
-    _cid, exchange_id = deliver(str(message).strip(), title)
-    _record_finish(initiative_id, "delivered" if exchange_id else "failed", result, str(message).strip(), exchange_id)
+    importance = str(verdict.get("importance") or "today")
+    ok, not_now = _may_speak(importance, told)
+    if ok and kind == "apps" and importance == "whenever":
+        # Nothing here matters today: not worth a message of its own. It can ride along with one that is.
+        ok, not_now = False, "nothing important enough for a message"
+    if not ok:
+        # Keep it: it goes into her next note instead of becoming another ping.
+        _record_finish(initiative_id, "held", result, None, None, _as_items(verdict.get("items")))
+        out["reason"] = f"kept for later: {not_now}"
+        return out
+    headline = " ".join(str(verdict.get("headline") or "").split())[:60] or title
+    _cid, exchange_id = deliver(message, headline)
+    _record_finish(initiative_id, "delivered" if exchange_id else "failed", result, message, exchange_id, _as_items(verdict.get("items")))
+    if exchange_id:
+        _clear_held()
     out["told"] = bool(exchange_id)
     out["reason"] = "told them" if exchange_id else "could not deliver"
     return out
@@ -934,15 +1053,31 @@ def _record_start(interest_id, title: str, brief: str, why: str, kind: str = "lo
         conn.close()
 
 
-def _record_finish(initiative_id: int, status: str, result: str, message: str | None, exchange_id: int | None) -> None:
+def _clear_held() -> None:
+    """What was kept back has now been said or judged not worth it."""
     conn = _connect()
     if conn is None:
         return
     try:
         with conn.cursor() as cur:
-            cur.execute("UPDATE initiatives SET status = %s, result = %s, message = %s, exchange_id = %s, "
+            cur.execute("UPDATE initiatives SET status = 'silent' WHERE user_key = %s AND status = 'held'", (_key(),))
+        conn.commit()
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        conn.close()
+
+
+def _record_finish(initiative_id: int, status: str, result: str, message: str | None, exchange_id: int | None,
+                   items: list[dict] | None = None) -> None:
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE initiatives SET status = %s, result = %s, message = %s, exchange_id = %s, items = %s, "
                         "finished_at = now() WHERE id = %s AND user_key = %s",
-                        (status, (result or "")[:20000], message, exchange_id, initiative_id, _key()))
+                        (status, (result or "")[:20000], message, exchange_id, json.dumps(items or []), initiative_id, _key()))
         conn.commit()
     except Exception as exc:  # noqa: BLE001
         print(f"[initiative] warning: could not record finish: {exc}", file=sys.stderr)
@@ -1028,7 +1163,7 @@ def overview() -> dict:
                        "strength": i["current"], "last_seen": i["last_seen"].isoformat() if i["last_seen"] else None,
                        "times_acted": i["times_acted"], "fading": i["current"] < _ACTIVE_FLOOR}
                       for i in list_interests()],
-        "recent": [{"id": d["id"], "title": d["title"], "why": d["why"], "status": d["status"],
+        "recent": [{"id": d["id"], "title": d["title"], "why": d["why"], "status": "silent" if d["status"] == "held" else d["status"],
                     "reaction": d["reaction"], "topic": d["topic"],
                     # What she told them, for a client that shows her notes
                     # outside the chat (the phone's home screen).

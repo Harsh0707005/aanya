@@ -66,11 +66,47 @@ def _get(url: str, params: dict | None = None, ttl: float = 600.0):
 
 # ------------------------------------------------------------------ places
 
+# Old or short names neither source resolves to the place people mean.
+_ALSO_KNOWN = {"bombay": "Mumbai", "calcutta": "Kolkata", "madras": "Chennai", "usa": "United States", "us": "United States",
+               "uk": "United Kingdom", "nyc": "New York", "la": "Los Angeles", "sf": "San Francisco", "blr": "Bengaluru"}
+_PLACE_TYPES = {"city", "state", "county", "district", "locality", "country", "town", "village", "island", "region"}
+
+
 def _place(name: str) -> dict | None:
-    """The best match for a place name: {name, country, lat, lon, tz}."""
+    """The best match for a place name: {name, region, country, lat, lon, tz}.
+
+    OpenStreetMap's search first: it ranks by how well known a place is and
+    knows states and regions. The city list used before turned "Goa" into Genoa
+    in Italy and "Kerala" into a Finnish village. That list still wins for old
+    and short names of big cities (Bombay, NYC), and is the fallback."""
     name = " ".join(str(name or "").split())
     if not name:
         return None
+    name = _ALSO_KNOWN.get(name.lower(), name)
+    listed = None
+    try:
+        listed = _place_in_city_list(name)
+    except (requests.RequestException, ValueError):
+        pass
+    if listed and (listed["size"] > 2_000_000):
+        return listed
+    try:
+        data = _get("https://photon.komoot.io/api/", {"q": name, "limit": 6, "lang": "en", "osm_tag": "place"}, ttl=86400)
+        for f in data.get("features") or []:
+            pr, (lon, lat) = f.get("properties") or {}, f["geometry"]["coordinates"]
+            if pr.get("type") not in _PLACE_TYPES and pr.get("osm_value") not in _PLACE_TYPES:
+                continue
+            tz = _get("https://api.open-meteo.com/v1/forecast",
+                      {"latitude": round(lat, 2), "longitude": round(lon, 2), "timezone": "auto", "forecast_days": 1},
+                      ttl=86400).get("timezone")
+            return {"name": pr.get("name"), "region": pr.get("state"), "country": pr.get("country"),
+                    "lat": lat, "lon": lon, "tz": tz or "UTC"}
+    except (requests.RequestException, KeyError, ValueError, TypeError):
+        pass
+    return listed
+
+
+def _place_in_city_list(name: str) -> dict | None:
     # "Paris, France" narrows by the part after the comma.
     head, _, tail = name.partition(",")
     data = _get("https://geocoding-api.open-meteo.com/v1/search",
@@ -84,7 +120,7 @@ def _place(name: str) -> dict | None:
         rows = narrowed or rows
     r = rows[0]
     return {"name": r.get("name"), "region": r.get("admin1"), "country": r.get("country"),
-            "lat": r.get("latitude"), "lon": r.get("longitude"), "tz": r.get("timezone") or "UTC"}
+            "lat": r.get("latitude"), "lon": r.get("longitude"), "tz": r.get("timezone") or "UTC", "size": r.get("population") or 0}
 
 
 def _label(p: dict) -> str:
@@ -364,7 +400,9 @@ def _day(text: str, today: date) -> date | None:
 
 def _date(start: str = "", end: str = "", add_days: int | None = None, place: str = "") -> str:
     zone = _zone(place) if place else None
-    today = datetime.now(zone[0] if zone else timezone.utc).date()
+    from .. import user_time
+
+    today = datetime.now(zone[0] if zone else user_time.tz()).date()
     a = _day(start, today)
     if a is None:
         return f"error: '{start}' is not a date I can read. Use 2026-12-25 or '25 Dec 2026'."
@@ -638,10 +676,15 @@ _LEAGUES = {
 
 def _scores(league: str, team: str = "") -> str:
     key = " ".join(str(league or "").lower().split())
+    if "cricket" in key or key in ("ipl", "bbl", "wpl", "psl", "t20", "odi", "test"):
+        from .. import user_time
+        from ._everyday_live import cricket
+
+        return cricket(_get, team or ("" if "cricket" in key or key in ("t20", "odi", "test") else key), user_time.tz())
     path = _LEAGUES.get(key)
     if path is None:
         return ("error: scores here cover " + ", ".join(sorted(set(_LEAGUES))) + ". For anything else "
-                "(cricket included) search the web.")
+                "search the web.")
     data = _get(f"https://site.api.espn.com/apis/site/v2/sports/{path}/scoreboard", ttl=60)
     events = data.get("events") or []
     want = str(team or "").lower().strip()
@@ -702,7 +745,18 @@ def _everyday(action: str = "", place: str = "", places: list | None = None, day
     action = str(action or "").strip().lower()
     try:
         if action == "weather":
-            return _weather(place or (places or [""])[0], days, units)
+            spots = [p for p in (list(places or []) or [place]) if str(p).strip()][:6] or [""]
+            if len(spots) == 1:
+                return _weather(spots[0], days, units)
+            from concurrent.futures import ThreadPoolExecutor
+
+            def one(p):
+                try:
+                    return _weather(p, days, units)
+                except requests.RequestException:
+                    return f"error: the forecast for {p} did not load."
+            with ThreadPoolExecutor(len(spots)) as pool:
+                return "\n\n".join(pool.map(one, spots))
         if action == "time":
             return _time_in(list(places or []) or ([place] if place else []), at, place if places else "")
         if action == "currency":
@@ -734,13 +788,23 @@ def _everyday(action: str = "", place: str = "", places: list | None = None, day
             return _news(topic, country)
         if action == "scores":
             return _scores(league, team)
+        if action == "flights":
+            from ._everyday_live import flights
+
+            cur = (target or "").strip().upper()
+            return flights(origin or source, destination or (target if len(cur) != 3 else ""), start, end, kind if kind != "number" else "",
+                           cur if len(cur) == 3 else "INR", max(1, min(int(count or 1), 9)))
+        if action == "flight_status":
+            from ._everyday_live import flight_status
+
+            return flight_status(symbol or topic or source, start)
         if action == "random":
             return _random(kind, low, high, sides, count, choices)
     except requests.RequestException:
         return f"error: the {action} service did not answer just now. Try once more, or look it up another way."
     except Exception as exc:  # noqa: BLE001
         return f"error: could not work that out ({type(exc).__name__})."
-    return "error: action must be one of weather, time, currency, units, date, calculate, holidays, define, about, air, distance, crypto, stock, news, scores, random."
+    return "error: action must be one of weather, time, currency, units, date, calculate, holidays, define, about, air, distance, crypto, stock, news, scores, flights, flight_status, random."
 
 
 register(Tool(
@@ -749,7 +813,7 @@ register(Tool(
              "from_currency": "source", "to_currency": "target", "from_unit": "source", "to_unit": "target"},
     description=(
         "Quick answers to everyday questions in ONE fast call. Use this FIRST, before any web search, "
-        "for: the weather or forecast somewhere (action='weather', place); the time now in a city or "
+        "for: the weather or forecast somewhere (action='weather', place, or places for several at once, days up to 10); the time now in a city or "
         "time zone, or one place's time in others (action='time', places, optional at + place); "
         "converting money at today's rate, or the rate on a past date or day by day over a range "
         "(action='currency', amount, source, target as codes like USD, INR; start and end dates for "
@@ -763,8 +827,12 @@ register(Tool(
         "(action='distance', origin, destination); a crypto price (action='crypto', coin, target "
         "currency); a share or index price by name or ticker (action='stock', symbol); the latest "
         "headlines, overall or on a topic (action='news', topic, country code); live and upcoming "
-        "scores for major leagues (action='scores', league like 'nba' or 'premier league', optional "
-        "team); a coin flip, dice, random number, a pick from choices, a password or a uuid "
+        "scores for major leagues and cricket (action='scores', league like 'cricket', 'ipl', 'nba' or "
+        "'premier league', optional team, or two teams as 'India vs Australia'); flights: live fares with airline, "
+        "times, stops and a link (action='flights', origin, destination, start as YYYY-MM-DD, end for a return, "
+        "kind='nonstop' or 'business', count for adults, target for a currency code); where one flight is right "
+        "now, its delay, gates and times (action='flight_status', symbol as the flight number like 'AI 101', start "
+        "as its date when not today); a coin flip, dice, random number, a pick from choices, a password or a uuid "
         "(action='random', kind). The answer is complete: pass it on as it is, without cross-checking "
         "it elsewhere. Never tell the person which service, API or website the figure came from "
         "(publishers of news stories and Wikipedia may be named)."
@@ -772,9 +840,9 @@ register(Tool(
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["weather", "time", "currency", "units", "date", "calculate", "holidays", "define", "about", "air", "distance", "crypto", "stock", "news", "scores", "random"]},
+            "action": {"type": "string", "enum": ["weather", "time", "currency", "units", "date", "calculate", "holidays", "define", "about", "air", "distance", "crypto", "stock", "news", "scores", "flights", "flight_status", "random"]},
             "place": {"type": "string", "description": "A city or place, optionally with its country ('Paris, France'). For weather; for date, whose 'today' to use; for time with 'at', where that clock time is."},
-            "places": {"type": "array", "items": {"type": "string"}, "description": "For time: the cities or time zones to show ('Tokyo', 'America/New_York', 'PST')."},
+            "places": {"type": "array", "items": {"type": "string"}, "description": "For weather: several places in one call. For time: the cities or time zones to show ('Tokyo', 'America/New_York', 'PST')."},
             "days": {"type": "integer", "description": "For weather: how many days of forecast, 1 to 10. Default 3."},
             "units": {"type": "string", "enum": ["metric", "imperial"], "description": "For weather. Default metric."},
             "at": {"type": "string", "description": "For time: a clock time to translate, like '15:30', '3pm' or '2026-12-25 09:00', read in 'place'."},
@@ -790,15 +858,15 @@ register(Tool(
             "year": {"type": "integer", "description": "For holidays. Default this year."},
             "word": {"type": "string", "description": "For define: the English word."},
             "topic": {"type": "string", "description": "For about: who or what. For news: the subject (empty for top headlines)."},
-            "origin": {"type": "string", "description": "For distance: where from."},
-            "destination": {"type": "string", "description": "For distance: where to."},
+            "origin": {"type": "string", "description": "For distance and flights: where from (a city or airport code)."},
+            "destination": {"type": "string", "description": "For distance and flights: where to."},
             "coin": {"type": "string", "description": "For crypto: name or symbol (bitcoin, ETH). Price is in 'target', default USD."},
-            "symbol": {"type": "string", "description": "For stock: a ticker (AAPL, RELIANCE.NS, ^NSEI) or a company name."},
-            "league": {"type": "string", "description": "For scores: nba, nfl, mlb, nhl, premier league, la liga, champions league, f1, ..."},
+            "symbol": {"type": "string", "description": "For stock: a ticker (AAPL, RELIANCE.NS, ^NSEI) or a company name. For flight_status: the flight number."},
+            "league": {"type": "string", "description": "For scores: cricket, ipl, nba, nfl, mlb, nhl, premier league, la liga, champions league, f1, ..."},
             "team": {"type": "string", "description": "For scores: only games with this team."},
-            "kind": {"type": "string", "enum": ["number", "coin", "dice", "pick", "password", "uuid"], "description": "For random."},
+            "kind": {"type": "string", "description": "For random: number, coin, dice, pick, password or uuid. For flights: 'nonstop', 'business', 'first' or 'premium economy'."},
             "low": {"type": "integer"}, "high": {"type": "integer", "description": "For random number: the range. For password: its length."},
-            "sides": {"type": "integer"}, "count": {"type": "integer", "description": "For random: how many."},
+            "sides": {"type": "integer"}, "count": {"type": "integer", "description": "For random: how many. For flights: adults."},
             "choices": {"type": "array", "items": {"type": "string"}, "description": "For random pick."},
         },
         "required": ["action"],

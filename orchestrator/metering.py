@@ -173,6 +173,24 @@ def _add(provider: str, model: str, what: str, **amounts) -> None:
     _ensure_flusher()
 
 
+def _who_asked() -> str:
+    """'helper' calls named after the module that made them ('helper: memory.retrieval'),
+    so the admin page shows which background job the money went to."""
+    what = purpose.get()
+    if what != "helper":
+        return what
+    try:
+        f = sys._getframe(2)
+        while f is not None:
+            name = f.f_globals.get("__name__", "")
+            if name.startswith("orchestrator.") and ".tests." not in name and not name.startswith(("orchestrator.providers", "orchestrator.metering")):
+                return "helper: " + name[len("orchestrator."):]
+            f = f.f_back
+    except Exception:
+        pass
+    return what
+
+
 def record_call(provider: str, model: str, usage: dict | None, *, input_includes_cached: bool = True) -> None:
     """One model call. ``usage`` is the adapters' normalised
     {input, output, cache_read, cache_write}. OpenAI-shaped adapters count
@@ -186,7 +204,7 @@ def record_call(provider: str, model: str, usage: dict | None, *, input_includes
         inp = int(usage.get("input") or 0)
         fresh = max(0, inp - cached) if input_includes_cached else inp
         out = int(usage.get("output") or 0)
-        _add(provider, model, purpose.get(), calls=1, input_tokens=fresh, cached_tokens=cached,
+        _add(provider, model, _who_asked(), calls=1, input_tokens=fresh, cached_tokens=cached,
              cache_write_tokens=write, output_tokens=out,
              cost_usd=token_cost(provider, model, fresh, cached, write, out))
     except Exception:

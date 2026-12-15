@@ -22,6 +22,7 @@ import { fetchPage, imageIds, PAGE, seen, stillRunning, toMsgs, type Msg } from 
 import { parseConnectLine, parseUseLine, type AppUse, type ConnectRequest } from '@/lib/apps';
 import { splitSources } from '@/lib/sources';
 import { askStream } from '@/lib/stream';
+import { createWriter } from '@/lib/writer';
 import { radius, space, useTheme } from '@/theme';
 
 // What the person sees while she works. No steps, tools or task names: only
@@ -90,6 +91,8 @@ export default function Chat() {
   const nav = useNavigation();
   const router = useRouter();
   const reduced = useReducedMotion();
+  const reducedRef = useRef(reduced);
+  reducedRef.current = reduced;
   const keyboardOpen = useKeyboardOpen();
   const params = useLocalSearchParams<{ id: string; q?: string; title?: string }>();
   const [cid, setCid] = useState<string | null>(params.id && params.id !== 'new' ? String(params.id) : null);
@@ -275,7 +278,6 @@ export default function Chat() {
       setBusy(true);
       let id = cid;
       let partial = '';
-      let frame: any = null;
       const paint = (final?: Partial<Msg>) => {
         const body = partial;
         if (sending.current.get(replyKey)?.saved) return; // the saved copy is already shown
@@ -288,6 +290,10 @@ export default function Chat() {
           return copy;
         });
       };
+      const writer = createWriter((text) => {
+        partial = text;
+        paint();
+      }, reducedRef.current);
       try {
         if (!id) {
           const made = await api('/conversations', { body: { title: text.slice(0, 60) || 'New chat' } });
@@ -312,14 +318,17 @@ export default function Chat() {
               }
             } else if (e.type === 'reply_start') {
               partial = '';
+              writer.begin();
             } else if (e.type === 'reply_delta') {
               if (!partial) setUsing(null);
-              partial += e.text || '';
-              if (!frame) frame = requestAnimationFrame(() => { frame = null; paint(); });
+              writer.push(e.text || '');
             } else if (e.type === 'answer') {
               answered = true;
-              partial = String(e.answer || '');
-              paint({ images: imageIds(e.attachments), connect: wants.length ? wants.slice() : undefined });
+              const whole = String(e.answer || '');
+              writer.flush(whole, () => {
+                partial = whole;
+                paint({ images: imageIds(e.attachments), connect: wants.length ? wants.slice() : undefined });
+              });
               const sent = sending.current.get(replyKey);
               if (sent) sent.answered = true;
               if ([...sending.current.values()].every((x) => x.answered)) setBusy(false);
@@ -339,6 +348,7 @@ export default function Chat() {
               }
             } else if (e.type === 'error') {
               answered = true;
+              writer.begin();
               partial = e.kind === 'provider' && e.error ? String(e.error) : "Something went wrong on my side. Try that again.";
               paint({ problem: true });
             }
@@ -355,6 +365,7 @@ export default function Chat() {
           paint({ problem: true });
         }
       } finally {
+        writer.stop();
         sending.current.delete(replyKey);
         // Another message sent meanwhile may still be waiting for its reply.
         if (sending.current.size === 0) {

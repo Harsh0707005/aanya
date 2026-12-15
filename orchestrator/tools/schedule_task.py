@@ -61,6 +61,7 @@ def _schedule_task(
     check_expect: str = "",
     check_fingerprint_regex: str = "",
     fire_on_first=False,
+    timezone: str = "",
 ) -> str:
     title = (title or "").strip()
     request = (request or "").strip()
@@ -82,10 +83,23 @@ def _schedule_task(
             time=time or None,
             weekday=weekday or None,
             day=day,
+            timezone=(timezone or "").strip() or None,
         )
     except ValueError as exc:
         return f"error: {exc}"
 
+    from .. import user_time
+
+    if user_time.unknown() and (kind or "").strip().lower() != "interval":
+        if not timezone and not re.search(r"(Z|[+-]\d\d:?\d\d)$", (at or "").strip()):
+            # Saved as the server's hour it would fire at the wrong time, silently.
+            return ("error: this person's time zone is not known, so a clock time cannot be scheduled yet. If you "
+                    "know their city (from this conversation or memory), call this again with `timezone` (e.g. "
+                    "'Asia/Kolkata'); otherwise ask them which city they are in.")
+        if timezone:
+            from .. import initiative
+
+            initiative.note_timezone(timezone)
     precheck, err = build_precheck_or_error(
         check_tool, check_args, fire_when, check_expect, check_fingerprint_regex, fire_on_first
     )
@@ -174,6 +188,7 @@ register(
                 "time": {"type": "string", "description": "For daily/weekly/monthly: 24-hour time HH:MM, e.g. '09:00'."},
                 "weekday": {"type": "string", "description": "For kind='weekly': day name like 'monday' (or 0-6, 0=Monday)."},
                 "day": {"type": "integer", "description": "For kind='monthly': day of month 1-31 (clamped to the month's length)."},
+                "timezone": {"type": "string", "description": "Only when the time is in a different zone from the person's own, or theirs is not known: a zone name like 'Asia/Kolkata'. Otherwise leave it out."},
                 "check_tool": {"type": "string", "description": "Optional precheck: the registered tool to run WITHOUT a model each tick (e.g. 'composio_multi_execute_tool', 'run_shell', 'web_api_call', 'read_file'). The worker is dispatched only when fire_when holds on its output."},
                 "check_args": {"type": "object", "description": "Arguments for check_tool, exactly as you would call it directly (validated against its schema). Put any time window here (e.g. a Gmail query 'from:x@y.com newer_than:2d')."},
                 "fire_when": {"type": "string", "enum": ["new_items", "changed", "nonempty", "matches"], "description": "When the precheck fires the worker. new_items: a new item appeared (use check_fingerprint_regex to extract ids; disappearing items don't fire). changed: output differs from last run. nonempty: output has content. matches: check_expect found. Default 'changed'."},

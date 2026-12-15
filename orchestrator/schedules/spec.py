@@ -1,7 +1,9 @@
 """Schedule-time math: turn a human schedule into concrete next-fire times.
 
-All times are LOCAL (the machine's timezone) — a personal assistant schedules
-against the wall clock the user reads, same reasoning as datetime_util. Supported
+All times are LOCAL to the person (orchestrator/user_time.py): a personal
+assistant schedules against the wall clock the user reads. The zone is stored in
+the spec ("tz"), because the next run is worked out later by the scheduler loop,
+which belongs to nobody. Supported
 kinds: once, interval, daily, weekly, monthly. (No cron dependency — these cover
 "daily / monthly / any interval" directly and are fully self-contained.)
 """
@@ -20,7 +22,26 @@ _WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Satur
 
 
 def local_now() -> datetime:
-    return datetime.now().astimezone()
+    from .. import user_time
+
+    return user_time.now()
+
+
+def _zone(spec: dict):
+    """The zone a schedule was made in, or None for one saved before zones were."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(spec["tz"]) if spec.get("tz") else None
+    except Exception:
+        return None
+
+
+def _stamp(spec: dict) -> dict:
+    from .. import user_time
+
+    name = user_time.zone_name()
+    return {**spec, "tz": name} if name else spec
 
 
 def _parse_weekday(value) -> int:
@@ -60,9 +81,13 @@ def _next_time_of_day(after: datetime, hour: int, minute: int) -> datetime:
 def compute_next_run(kind: str, spec: dict, after: datetime | None = None) -> datetime | None:
     """Next fire time strictly after `after` (default: now), or None for a
     'once' schedule (which fires exactly at its stored time, then disables)."""
-    after = after or local_now()
-    if after.tzinfo is None:
+    zone = _zone(spec)
+    if after is None:
+        after = datetime.now(zone) if zone else datetime.now().astimezone()
+    elif after.tzinfo is None:
         after = after.astimezone()
+    if zone:
+        after = after.astimezone(zone)
 
     if kind == "once":
         return None
@@ -101,6 +126,7 @@ def build_schedule(
     time: str | None = None,
     weekday=None,
     day=None,
+    timezone: str | None = None,
 ) -> tuple[dict, datetime]:
     """Validate the fields for a kind and return (spec, first_run_at). Raises
     ValueError with a clear message on bad/missing input."""
@@ -108,16 +134,25 @@ def build_schedule(
     if kind not in VALID_KINDS:
         raise ValueError(f"kind must be one of {', '.join(VALID_KINDS)}")
     now = local_now()
+    stamp = _stamp
+    if timezone:
+        from zoneinfo import ZoneInfo
+
+        try:
+            now = datetime.now(ZoneInfo(timezone))
+        except Exception:
+            raise ValueError(f"'timezone' ({timezone}) is not a zone name; use one like 'Asia/Kolkata'")
+        stamp = lambda s: {**s, "tz": timezone}  # noqa: E731
 
     if kind == "once":
         if not at:
             raise ValueError("'once' schedules need 'at' — an ISO datetime like 2026-07-28T09:00")
         run_at = datetime.fromisoformat(at)
         if run_at.tzinfo is None:
-            run_at = run_at.astimezone()  # interpret naive as local
+            run_at = run_at.replace(tzinfo=now.tzinfo)  # a bare time is the person's own clock
         if run_at <= now:
             raise ValueError(f"'at' ({at}) is in the past — schedule a future time")
-        return {}, run_at
+        return stamp({}), run_at
 
     if kind == "interval":
         if not every_seconds:
@@ -145,6 +180,7 @@ def build_schedule(
         if not (1 <= d <= 31):
             raise ValueError("'day' must be 1-31")
         spec = {"day": d, "hour": hour, "minute": minute}
+    spec = stamp(spec)
     return spec, compute_next_run(kind, spec, now)
 
 

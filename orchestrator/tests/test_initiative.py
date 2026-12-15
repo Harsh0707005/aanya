@@ -359,3 +359,58 @@ def test_daytime_is_the_persons_own_not_the_servers(person, monkeypatch):
     assert initiative._local_now().utcoffset() == datetime.now(ZoneInfo("Asia/Tokyo")).utcoffset()
     initiative.note_timezone("America/Los_Angeles")   # they travelled
     assert initiative._local_now().utcoffset() == datetime.now(ZoneInfo("America/Los_Angeles")).utcoffset()
+
+
+# ------------------------------------------------ speaking like a person
+
+def _item(key, title="Thing", detail="It needs you.", link=""):
+    return {"key": key, "title": title, "detail": detail, "link": link}
+
+
+def test_several_things_become_a_short_list_and_one_is_just_said():
+    two = initiative._compose({"opener": "Two things for you today.", "items": [
+        _item("a", "Raymund", "He is waiting on your answer.", "https://x.test/1"), _item("b", "Leaked password", "Rotate it.")], "closer": ""})
+    assert two.split("\n\n")[0] == "Two things for you today."
+    assert "- **Raymund**: He is waiting on your answer. [Open](https://x.test/1)\n- **Leaked password**: Rotate it." in two
+    assert initiative._compose({"opener": "", "items": [_item("a", detail="Raymund is waiting.")], "closer": ""}) == "Raymund is waiting."
+
+
+def test_she_speaks_less_the_more_she_is_left_unanswered():
+    from datetime import timedelta
+    now = initiative._now()
+    told = lambda *rs: [{"when": now - timedelta(hours=h), "message": "x", "keys": [], "reaction": r} for h, r in rs]  # noqa: E731
+    assert initiative._may_speak("today", [], now)[0]
+    assert not initiative._may_speak("today", told((2, "none")), now)[0]
+    assert initiative._may_speak("now", told((2, "none")), now)[0]
+    assert initiative._may_speak("today", told((6, "none")), now)[0]
+    assert not initiative._may_speak("today", told((6, "none"), (20, "none")), now)[0]          # two unanswered: wait longer
+    assert initiative._may_speak("today", told((6, "engaged"), (20, "none")), now)[0]
+    assert not initiative._may_speak("today", told((5, "engaged"), (9, "engaged"), (14, "engaged")), now)[0]   # enough for a day
+
+
+def test_the_same_thing_is_not_told_twice_and_extras_wait(person, monkeypatch):
+    monkeypatch.setenv("AANYA_INITIATIVE_DAILY_MAX", "9")
+    _said("find me ML internships")
+    found = {"tell": True, "importance": "now", "headline": "Password leaked", "items": [_item("leak", "Leaked password", "Rotate it.")]}
+    _acting(monkeypatch, found)
+    assert initiative.think(force=True)["told"]
+    _acting(monkeypatch, {**found, "importance": "today"})
+    again = initiative.think(force=True)
+    assert not again["told"] and again["reason"] == "found nothing worth telling"
+    _acting(monkeypatch, {"tell": True, "importance": "whenever", "items": [_item("cafe", "New cafe", "It opened.")]})
+    later = initiative.think(force=True)
+    assert not later["told"] and later["reason"].startswith("kept for later")
+    assert [i["key"] for i in initiative._held()] == ["cafe"]
+
+
+def test_a_look_at_their_apps_with_nothing_important_sends_nothing(person, monkeypatch):
+    monkeypatch.setattr(initiative, "connected_apps", lambda: ["Gmail (Personal)"])
+    monkeypatch.setattr(initiative, "_do_work", lambda *a, **k: "A comment awaits approval.")
+    answers = [{"interests": [], "act": {"kind": "apps", "title": "Look", "brief": "Read Gmail", "why": "You connected it."}},
+               {"tell": True, "importance": "whenever", "items": [_item("comment", "A comment", "It awaits approval.")]}]
+    monkeypatch.setattr(initiative, "_ask_json", lambda *a, **k: answers.pop(0))
+    _said("hello")
+    sent = []
+    monkeypatch.setattr(initiative, "deliver", lambda *a, **k: sent.append(a) or ("c", 1))
+    out = initiative.think(force=True)
+    assert not out["told"] and not sent and "nothing important" in out["reason"]

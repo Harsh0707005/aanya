@@ -19,6 +19,8 @@ def net(monkeypatch):
 
     def fake(url, params=None, ttl=600.0):
         calls.append((url, params))
+        if "photon" in url:
+            return {}
         if "geocoding" in url:
             return PLACE if (params or {}).get("name", "").lower() != "atlantis" else {}
         if "forecast" in url:
@@ -27,6 +29,8 @@ def net(monkeypatch):
             return {"result": "success", "rates": {"INR": 92.5, "EUR": 0.93}, "time_last_update_utc": "Mon, 14 Dec 2026 00:02:31 +0000"}
         if "nager" in url:
             return [{"date": "2026-01-01", "name": "New Year's Day"}, {"date": "2026-12-25", "name": "Christmas Day"}]
+        if "photon" in url:
+            return {}
         raise AssertionError(url)
 
     monkeypatch.setattr(ev, "_get", fake)
@@ -150,6 +154,8 @@ def test_define_about_air_and_distance(monkeypatch):
             return {"current": {"us_aqi": 126, "pm2_5": 45.8, "pm10": 52.4, "uv_index": 3}}
         if "osrm" in url:
             return {"routes": [{"distance": 148000, "duration": 9900}]}
+        if "photon" in url:
+            return {}
         raise AssertionError(url)
 
     monkeypatch.setattr(ev, "_get", fake)
@@ -173,6 +179,8 @@ def test_crypto_and_stock(monkeypatch):
         if "finance/chart" in url:
             return {"chart": {"result": [{"meta": {"regularMarketPrice": 1283.7, "chartPreviousClose": 1284.7, "currency": "INR",
                     "fullExchangeName": "NSE", "regularMarketTime": 1797242938, "fiftyTwoWeekLow": 1100, "fiftyTwoWeekHigh": 1611.8}}]}}
+        if "photon" in url:
+            return {}
         raise AssertionError(url)
 
     monkeypatch.setattr(ev, "_get", fake)
@@ -217,3 +225,71 @@ def test_past_rates_for_a_day_and_a_range(monkeypatch):
     assert "On 2026-11-03: 10.00 USD = 947.50 INR" in one and "frankfurter" not in one.lower()
     many = ev._everyday(action="currency", source="USD", target="INR", start="2026-12-01", end="2026-12-02")
     assert "- 2026-12-02: 93.0000" in many and "Low 92.5000, high 93.0000" in many and "+0.54%" in many
+
+
+def test_a_region_is_not_a_far_away_city(monkeypatch):
+    def fake(url, params=None, ttl=600.0):
+        if "geocoding" in url:
+            return {"results": [{"name": "Genoa", "country": "Italy", "latitude": 44.4, "longitude": 8.9, "timezone": "Europe/Rome", "population": 580097}]}
+        if "photon" in url:
+            return {"features": [{"properties": {"name": "Goa", "country": "India", "type": "state"}, "geometry": {"coordinates": [74.08, 15.3]}}]}
+        return {"timezone": "Asia/Kolkata"}
+    monkeypatch.setattr(ev, "_get", fake)
+    assert ev._place("Goa")["country"] == "India"
+
+
+def test_weather_for_several_places_is_one_call(net):
+    out = ev._everyday(action="weather", places=["Pune", "Pune, Nowhere"])
+    assert out.count("Weather in") == 2
+
+
+FARE = ('<div aria-label="From 3223 Indian rupees. Nonstop flight with IndiGo. Leaves Kempegowda at 6:10\u202fAM on Sunday, January 10 and '
+        'arrives at Dabolim at 7:30\u202fAM on Sunday, January 10. Total duration 1 hr 20 min.   Select flight"></div>'
+        '<div aria-label="From 2900 Indian rupees. 1 stop flight with Air India. Leaves Kempegowda at 9:00\u202fPM on Sunday, January 10 and '
+        'arrives at Dabolim at 1:30\u202fAM on Monday, January 11. Total duration 4 hr 30 min. Layover (1 of 1) is a 2 hr layover at Mumbai.   Select"></div>')
+
+
+def test_flights_sorts_filters_and_links(monkeypatch):
+    from orchestrator.tools import _everyday_live as live
+
+    pages = ["<html>not yet</html>", FARE]
+    monkeypatch.setattr(live.time, "sleep", lambda s: None)
+    monkeypatch.setattr(live.requests, "get", lambda *a, **k: type("R", (), {"text": pages.pop(0) if pages else "x"})())
+    live._seen.clear()
+    out = ev._everyday(action="flights", origin="Bangalore", destination="Goa", start="2031-01-10")
+    assert out.index("INR 2,900 Air India") < out.index("INR 3,223 IndiGo") and "google.com/travel/flights" in out
+    assert "Cheapest" not in out and "layover 2 hr at Mumbai" in out
+    direct = ev._everyday(action="flights", origin="Bangalore", destination="Goa", start="2031-01-10", kind="nonstop")   # remembered, no fetch
+    assert "IndiGo" in direct and "Air India" not in direct
+    assert ev._everyday(action="flights", origin="A", destination="B", start="2020-01-10").startswith("error:")
+    gone = ev._everyday(action="flights", origin="X", destination="Y", start="2031-01-10")
+    assert gone.startswith("error:") and "Link to the live results" in gone
+
+
+def test_cricket_puts_big_live_matches_first(monkeypatch):
+    def ev_(name, summary): return {"name": name, "summary": summary, "date": "2026-12-15T05:00:00Z", "competitors": [{"displayName": name.split(" v ")[0], "score": "182/4"}]}
+    monkeypatch.setattr(ev, "_get", lambda *a, **k: {"sports": [{"leagues": [
+        {"name": "Plunket Shield", "events": [ev_("Otago v Canterbury", "Live")]}, {"name": "Tour", "events": [ev_("India v England", "Live")]}]}]})
+    out = ev._everyday(action="scores", league="cricket")
+    assert out.index("India v England") < out.index("Otago")
+    assert "India v England" in ev._everyday(action="scores", league="cricket", team="India vs England")
+    assert "No cricket match between" in ev._everyday(action="scores", league="cricket", team="India vs Australia")
+
+
+def test_one_flights_live_status(monkeypatch):
+    import json as j
+    from orchestrator.tools import _everyday_live as live
+
+    flight = {"status": {"statusCode": "L", "status": "Arrived", "statusDescription": "Delayed by 30m"},
+              "schedule": {"scheduledDeparture": "2026-12-15T20:45:00.000", "estimatedActualDeparture": "2026-12-15T21:07:00.000", "estimatedActualDepartureTitle": "Actual",
+                           "scheduledArrival": "2026-12-15T22:25:00.000", "estimatedActualArrival": "2026-12-15T22:55:00.000", "estimatedActualArrivalTitle": "Actual"},
+              "departureAirport": {"city": "Surat", "iata": "STV", "times": {"scheduled": {"timezone": "IST"}}},
+              "arrivalAirport": {"city": "Delhi", "iata": "DEL", "terminal": "2", "baggage": "01", "times": {"scheduled": {"timezone": "IST"}}}}
+    page = '<script id="__NEXT_DATA__" type="application/json">' + j.dumps({"props": {"initialState": {"flightTracker": {"flight": flight}}}}) + "</script>"
+    asked = []
+    monkeypatch.setattr(live.requests, "get", lambda u, **k: asked.append(u) or type("R", (), {"text": page})())
+    live._tracked.clear()
+    out = ev._everyday(action="flight_status", symbol="6e-2709")
+    assert asked == ["https://www.flightstats.com/v2/flight-tracker/6E/2709"]
+    assert "Delayed by 30m" in out and "actual Tue 15 Dec 22:55 IST" in out and "baggage belt 01" in out
+    assert ev._everyday(action="flight_status", symbol="the flight").startswith("error:")
