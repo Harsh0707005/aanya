@@ -1409,3 +1409,21 @@ def test_action_notes_are_not_shown_to_people():
     mid = "First part.\n\n[Actions it took: web_search(query=x)]\n\nSecond part stays."
     assert hide_action_notes(mid) == "First part.\n\nSecond part stays."
     assert hide_action_notes("Nothing to hide [Actions are fine].") == "Nothing to hide [Actions are fine]."
+
+
+def test_a_helper_result_says_when_it_came_in():
+    """So the app can show it after what was said meanwhile, not above it."""
+    from datetime import datetime, timedelta, timezone
+
+    from orchestrator import chat_api
+
+    t = datetime(2026, 12, 15, 21, 50, tzinfo=timezone.utc)
+    rows = [
+        {"id": 1, "query": "Landed?", "response": "Checking now.", "source": "api", "created_at": t, "trace": {"tasks": [{"id": "t1", "title": "AI 128 check"}]}},
+        {"id": 2, "query": "?", "response": "Still looking.", "source": "api", "created_at": t + timedelta(seconds=20), "trace": {}},
+        {"id": 3, "query": "x", "response": "Landed at 03:29.", "source": "task:t1:AI 128 check", "created_at": t + timedelta(seconds=45), "trace": {}},
+    ]
+    out = chat_api.format_chat_messages(rows)
+    assert [m["id"] for m in out] == [1, 2]
+    assert out[0]["outcome"] == "Landed at 03:29." and out[0]["outcome_at"] > out[1]["created_at"]
+    assert out[1]["outcome_at"] is None

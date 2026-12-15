@@ -577,6 +577,9 @@ def format_chat_messages(exchanges: list[dict]) -> list[dict]:
                 parent["outcome"] = task["result"]
             elif task["error"]:
                 parent["outcome"] = f"Task failed: {task['error']}"
+            if task["result"] or task["error"]:
+                # When it came in: a result belongs after whatever was said while it was being worked on.
+                parent["outcome_at"] = _iso(ex.get("created_at"))
             if task["activity"]:
                 parent["activity"] = list(parent.get("activity") or []) + list(task["activity"])
             if task["steps"]:
@@ -618,6 +621,7 @@ def format_chat_messages(exchanges: list[dict]) -> list[dict]:
             "tasks": list(trace.get("tasks") or []),
             "steps": list(trace.get("steps") or []),
             "outcome": hide_action_notes(trace.get("outcome") or "") or None,
+            "outcome_at": None,
             "attachments": list(trace.get("attachments") or []),
             # Messages the person added while this reply was still being worked on.
             "interjections": [str(x) for x in (trace.get("interjections") or []) if x],
@@ -683,6 +687,7 @@ def _catch_up_interrupted_tasks(out: list[dict]) -> None:
             if parent_created and row.get("created_at") and row["created_at"] > parent_created:
                 continue
             t["status"] = row["status"]
+            item["outcome_at"] = item.get("outcome_at") or _iso(row.get("finished_at"))
             if row.get("result"):
                 t["result"] = row["result"]
                 item["outcome"] = item.get("outcome") or row["result"]
