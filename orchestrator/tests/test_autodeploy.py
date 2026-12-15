@@ -188,7 +188,7 @@ def test_deploy_script_content(tmp_path):
     dep_sync_idx = script.index("syncing python deps")
     dep_fail_idx = script.index("dep sync failed")
     assert dep_fail_idx > dep_sync_idx
-    dep_fail_block = script[dep_fail_idx : dep_fail_idx + 100]
+    dep_fail_block = script[dep_fail_idx : dep_fail_idx + 420]
     assert "exit 1" in dep_fail_block
     # Import sanity check catches a dep sync that "succeeded" but still left
     # the code unimportable (e.g. a transitive install failure).
@@ -197,7 +197,7 @@ def test_deploy_script_content(tmp_path):
     import_check_idx = script.index("import orchestrator.server")
     import_fail_idx = script.index("python import check failed")
     assert import_fail_idx > import_check_idx
-    import_fail_block = script[import_fail_idx : import_fail_idx + 60]
+    import_fail_block = script[import_fail_idx : import_fail_idx + 800]
     assert "exit 1" in import_fail_block
 
 
@@ -416,3 +416,40 @@ def test_deploy_script_rebuilds_the_public_website(tmp_path):
     block = script[script.index("building website/"):script.index("skipping website build")]
     assert "out.prev" in block and "exit 1" not in block
     assert script.index("import orchestrator.server") < script.index("building website/")
+
+
+def test_code_that_cannot_start_is_rolled_back(tmp_path):
+    """A pushed commit that breaks startup leaves the running version on disk."""
+    import os
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if not shutil.which("flock"):
+        pytest.skip("needs flock")
+    git = lambda cwd, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+    origin, repo = tmp_path / "origin", tmp_path / "repo"
+    (origin / "orchestrator").mkdir(parents=True)
+    git(origin, "init", "-q", "-b", "main")
+    (origin / "orchestrator" / "__init__.py").write_text("")
+    (origin / "orchestrator" / "server.py").write_text("ok = 1\n")
+    git(origin, "add", "-A"); git(origin, "commit", "-qm", "good")
+    git(tmp_path, "clone", "-q", str(origin), str(repo))
+    good = git(repo, "rev-parse", "HEAD")
+    (origin / "orchestrator" / "server.py").write_text("re.compile('x')\n")
+    git(origin, "commit", "-qam", "broken")
+    for name, body in (("pip", "#!/bin/sh\nexit 0\n"), ("python", '#!/bin/sh\nexec python3 "$@"\n'), ("timeout", '#!/bin/sh\nshift; exec "$@"\n')):
+        f = repo / ".venv" / "bin" / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(body); f.chmod(0o755)
+    marker = tmp_path / "state" / "pending"
+    marker.parent.mkdir(); marker.write_text("x")
+    from orchestrator.autodeploy import DeployQueue
+
+    q = DeployQueue(repo_dir=repo, marker_path=marker, log_path=tmp_path / "state" / "log")
+    script = tmp_path / "d.sh"; script.write_text(q._deploy_script())
+    done = subprocess.run(["bash", str(script)], capture_output=True, text=True, env={**os.environ, "HOME": str(tmp_path), "PATH": f"{repo}/.venv/bin:" + os.environ["PATH"]})
+    assert done.returncode == 1
+    assert git(repo, "rev-parse", "HEAD") == good and not marker.exists()
+    assert "rolled back" in (tmp_path / "state" / "log").read_text()

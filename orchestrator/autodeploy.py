@@ -259,6 +259,7 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
   # The website build regenerates this tracked file on every deploy; drop
   # that local copy so a commit that also touches it can't block the pull.
   git -C "$REPO" checkout -- website/data/metrics.json >> "$LOG" 2>&1
+  running="$(git -C "$REPO" rev-parse HEAD 2>/dev/null)"
   git -C "$REPO" pull --ff-only >> "$LOG" 2>&1
   pull_rc=$?
   set -e
@@ -280,6 +281,8 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     set -e
     if [ "$dep_rc" -ne 0 ]; then
       log "dep sync failed (rc=$dep_rc); leaving marker in place"
+      # New code without its new packages may not start: keep the old code until a retry works.
+      if [ -n "$running" ]; then git -C "$REPO" reset --hard "$running" >> "$LOG" 2>&1 || true; fi
       exit 1
     fi
     log "deps synced"
@@ -292,6 +295,15 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     set -e
     if [ "$import_rc" -ne 0 ]; then
       log "python import check failed: $import_err"
+      # Code that cannot start must not stay on disk: the reloader would
+      # restart into it, and the webhook that receives the fix lives in that
+      # same server. Go back to the version that was running; the marker is
+      # cleared because trying the same commit again cannot help (the next
+      # push sets it again).
+      if [ -n "$running" ] && git -C "$REPO" reset --hard "$running" >> "$LOG" 2>&1; then
+        rm -f -- "$MARKER"
+        log "rolled back to $running; waiting for a fixed push"
+      fi
       exit 1
     fi
   else
