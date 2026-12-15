@@ -93,6 +93,8 @@ def summarize(tool: str, args: dict | None, status: str = "ok", scope: str = "se
         s = f"Controlled {app} on {device_name or 'your Mac'}" if app else f"Controlled an app on {device_name or 'your Mac'}"
     elif t == "read_file":
         s = f"Read a file: {_base(a.get('path'))}"
+    elif t == "make_image":
+        s = "Changed a picture" if a.get("images") else "Made a picture"
     elif t == "make_file":
         s = f"Made a file: {_base(a.get('path') or a.get('filename'))}"
     elif t in {"send_file", "share_with_user"}:

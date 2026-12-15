@@ -88,10 +88,10 @@ class TextSink:
         if text:
             self._emit({"type": "reply_delta", "text": text})
 
-    def preparing(self, filename: str) -> None:
-        """She has begun writing a file into a tool call. That can take half a
-        minute with no reply text to show, so the apps say what is being made."""
-        self._emit({"type": "preparing", "text": f"Writing {filename}"})
+    def preparing(self, what: str) -> None:
+        """She has begun making something inside a tool call ("Writing Budget.xlsx").
+        That can take half a minute with no reply text to show, so the apps say so."""
+        self._emit({"type": "preparing", "text": what})
 
     def _emit(self, event: dict) -> None:
         try:

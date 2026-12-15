@@ -173,5 +173,5 @@ def prompt_block(user_id=None) -> str:
         "make_file call. For custom work the shell's python3 already has openpyxl, python-docx, python-pptx, "
         "pandas, matplotlib, reportlab, weasyprint, Pillow, pypdf and beautifulsoup4, with soffice, pdftoppm and "
         "ffmpeg beside it; nothing needs installing. Never quote this server path to the "
-        "person; describe files by name."
+        "person, nor folders like out/ or files/; describe files by name."
     )

@@ -60,6 +60,8 @@ _PLATFORM = {
     # (user_workspace.confine inside each handler), attached via the per-user
     # outbound store
     "make_file", "read_file", "send_file",
+    # pictures: own folder, metered, capped per person per day (tools/make_image.py)
+    "make_image",
     # the coding agents: run on the server, in the caller's workspace, sandboxed
     "cursor_agent", "claude_code",
     # a shell inside the caller's own server workspace, in the agents' sandbox
