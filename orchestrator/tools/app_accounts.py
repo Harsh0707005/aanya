@@ -43,6 +43,9 @@ def _app_accounts(action: str, app: str | None = None, name: str | None = None,
             for k, v in rows.items():
                 if any(str(r["status"]).lower() in ("active", "connected") for r in v):
                     composio_link.links_settled(k)
+            if slug and not rows:
+                return json.dumps({"note": f"{slug} is not connected. Call this again with action='connect', app='{slug}' to put a "
+                                           "Connect button under your reply, then say in one line that it is there."})
             return json.dumps(rows or {"note": "No apps connected yet."})
         if not slug:
             return "error: app is required (the app's id from composio_search_tools, e.g. gmail)."

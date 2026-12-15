@@ -206,3 +206,36 @@ def flight_status(number: str, day: str = "") -> str:
     text = "\n".join(lines)
     _tracked[url] = (time.time(), text)
     return text
+
+
+# ------------------------------------------ gold, silver and fuel, by Indian city
+
+_RATE_PAGES = {
+    "gold": ("gold-rates/{c}.html", "gold-rates/"), "silver": ("silver-rates/{c}.html", "silver-rates/"),
+    "petrol": ("petrol-price-in-{c}.html", "petrol-price.html"), "diesel": ("diesel-price-in-{c}.html", "diesel-price.html"),
+    "lpg": ("lpg-price-in-{c}.html", "lpg-price.html"),
+}
+_RATE_LINE = re.compile(r"(?:Today's|The price of|The Domestic|The Commercial|In the last|Over the past)(?:[^.₹]|\.(?=\d)){3,140}?₹\s?[\d,]+(?:\.\d+)?(?:[^.]|\.(?=\d))*?(?:per (?:gram|kilogram|litre)|cylinder|compared to|₹\s?[\d,.]+)(?:[^.]|\.(?=\d))*\.")
+
+
+def rates(get_text, what: str, city: str = "") -> str:
+    """Today's price of gold, silver, petrol, diesel or cooking gas in an Indian city."""
+    kind = next((k for k in _RATE_PAGES if k in (what or "").lower()), "lpg" if "gas" in (what or "").lower() else "")
+    if not kind:
+        return "error: rates covers gold, silver, petrol, diesel and lpg in India."
+    slug = re.sub(r"[^a-z]+", "-", (city or "").split(",")[0].lower()).strip("-")
+    slug = {"bengaluru": "bangalore", "gurugram": "gurgaon", "new-delhi": "delhi", "prayagraj": "allahabad"}.get(slug, slug)
+    for page in ([_RATE_PAGES[kind][0].format(c=slug)] if slug and slug != "india" else []) + [_RATE_PAGES[kind][1]]:
+        try:
+            raw = get_text("https://www.goodreturns.in/" + page, ttl=1200)
+        except requests.RequestException:
+            continue
+        text = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", re.sub(r"(?s)<(script|style).*?</\1>", " ", raw))))
+        start = text.rfind("Crude Oil", 0, 12000)
+        lines = [m.group(0).strip()[:320] for m in _RATE_LINE.finditer(text[max(start, 0) + 40:][:6000])][:2]
+        if lines:
+            day = re.search(r"\((\d{1,2} \w+ 20\d\d)\)", raw)
+            where = "" if slug and slug in page else " (India; no separate figure for that city)" if slug else " (India)"
+            return (f"{kind.upper() if kind == 'lpg' else kind.title()} today{', ' + day[1] if day else ''}{where}:\n" + "\n".join(lines)
+                    + ("\nJewellers add making charges and 3% GST." if kind == "gold" else ""))
+    return f"error: today's {kind} rate did not load. Search the web for it."

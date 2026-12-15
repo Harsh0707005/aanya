@@ -62,7 +62,7 @@ class ActivitySession:
     def __init__(self) -> None:
         self.q: queue.Queue = queue.Queue()
         self.task_ids: set[str] = set()
-        self.thread_id = threading.get_ident()
+        self._thread: threading.Thread = threading.current_thread()
         self._closed = False
         # Accumulated for persisting a reloadable thought trail on the
         # conversation exchange once the stream ends (see server.ask_stream).
@@ -98,12 +98,31 @@ class ActivitySession:
         except Exception:
             pass
 
+    def owns_current_thread(self) -> bool:
+        """Is this very thread the one answering this stream? The number alone
+        is not proof: a stream stays open for up to 45 minutes after its thread
+        ended, and the system hands the number to the next one, which may be
+        answering somebody else. The thread must still be the same object."""
+        return threading.current_thread() is self._thread
+
+    @property
+    def thread_id(self) -> int | None:
+        return self._thread.ident
+
+    @thread_id.setter
+    def thread_id(self, ident: int) -> None:
+        """Set by the thread that answers (``session.thread_id = get_ident()``)."""
+        current = threading.current_thread()
+        self._thread = current if current.ident == ident else next(
+            (t for t in threading.enumerate() if t.ident == ident), current)
+
     def wants(self, label: tuple[str, str] | None) -> bool:
-        if threading.get_ident() == self.thread_id:
-            return True
         if label and label[0] in self.task_ids:
             return True
-        return False
+        bound = _current_session.get()
+        if bound is not None and not label:
+            return bound is self
+        return self.owns_current_thread()
 
     def record_activity(self, event: dict) -> None:
         text = (event.get("text") or "").strip()
@@ -318,7 +337,7 @@ def note_task(task_id: str) -> None:
         return
     tid = threading.get_ident()
     with _lock:
-        sessions = [s for s in _sessions if s.thread_id == tid]
+        sessions = [s for s in _sessions if s.thread_id == tid and s.owns_current_thread()]
     for matched in sessions:
         _owner[task_id] = matched
         matched.note_task(task_id)

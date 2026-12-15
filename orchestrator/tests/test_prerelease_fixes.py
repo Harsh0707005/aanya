@@ -437,6 +437,9 @@ def test_overlapping_streams_each_keep_their_task_events(client, monkeypatch):
         srv.task_runner._emit("done", _task("tB", result="B result"), "")
         return "answer B"
 
+    from orchestrator.tasks import runner
+
+    before = set(runner._listeners)      # other features listen too, for the life of the process
     monkeypatch.setattr(srv, "core_run", fake_run)
     monkeypatch.setattr(srv, "_STREAM_TAIL_SECONDS", 2, raising=False)
     # Every task is reviewed now; stub it so no live model call decides
@@ -460,9 +463,7 @@ def test_overlapping_streams_each_keep_their_task_events(client, monkeypatch):
     assert "answer A" in bodies["A"] and "tB" not in bodies["A"]
     assert "answer B" in bodies["B"]
     assert '"task_id": "tB"' in bodies["B"] or '"task_id":"tB"' in bodies["B"]
-    from orchestrator.tasks import runner
-
-    assert runner._listeners == {}  # both streams removed their listener
+    assert set(runner._listeners) == before  # both streams removed their listener
 
 
 # ===================================================================== 7. plain errors for non-owners

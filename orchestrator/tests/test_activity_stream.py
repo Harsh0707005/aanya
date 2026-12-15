@@ -377,3 +377,29 @@ def test_ask_stream_leaves_a_task_an_earlier_message_started(client, monkeypatch
         assert not [e for e in events if e.get("type") == "task"], events
     finally:
         task_runner.registry().update(earlier.id, status=TaskStatus.DONE, result="cleanup")
+
+
+def test_a_finished_turns_stream_never_gets_the_next_persons_lines():
+    """A stream stays open after its thread ends and the system reuses thread
+    numbers: matching on the number alone sent one person's activity to another."""
+    import threading
+
+    from orchestrator import activity
+
+    with activity.session() as old:
+        t = threading.Thread(target=lambda: setattr(old, "thread_id", threading.get_ident()))
+        t.start(); t.join()
+        leaked = []
+
+        def later_turn():
+            # Whatever number this thread was given, pretend it is the old one.
+            old._thread._ident = threading.get_ident()
+            leaked.append(old.wants(None))
+        t2 = threading.Thread(target=later_turn); t2.start(); t2.join()
+        assert leaked == [False]
+        with activity.session() as mine:
+            tok = activity.bind_current(mine)
+            try:
+                assert mine.wants(None) and not old.wants(None)
+            finally:
+                activity.reset_current(tok)

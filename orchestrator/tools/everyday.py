@@ -35,6 +35,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
+import re
 import time as _time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, available_timezones
@@ -620,6 +621,8 @@ def _stock(symbol: str) -> str:
         return "error: give the company name or ticker."
     found = _get("https://query2.finance.yahoo.com/v1/finance/search", {"q": query, "quotesCount": 5, "newsCount": 0}, ttl=3600)
     quotes = [q for q in (found.get("quotes") or []) if q.get("symbol")]
+    if not quotes and re.match(r"^[\w^=-]{1,15}(\.[A-Z]{1,3})?$", query.upper()):
+        quotes = [{"symbol": query.upper()}]      # the search is flaky for exact tickers; the price lookup is not
     if not quotes:
         return f"error: no listed company or index matches '{query}'."
     q = next((x for x in quotes if x["symbol"].upper() == query.upper()), quotes[0])
@@ -794,6 +797,10 @@ def _everyday(action: str = "", place: str = "", places: list | None = None, day
             cur = (target or "").strip().upper()
             return flights(origin or source, destination or (target if len(cur) != 3 else ""), start, end, kind if kind != "number" else "",
                            cur if len(cur) == 3 else "INR", max(1, min(int(count or 1), 9)))
+        if action == "rates":
+            from ._everyday_live import rates
+
+            return rates(_get_text, topic or symbol or kind, place)
         if action == "flight_status":
             from ._everyday_live import flight_status
 
@@ -804,7 +811,7 @@ def _everyday(action: str = "", place: str = "", places: list | None = None, day
         return f"error: the {action} service did not answer just now. Try once more, or look it up another way."
     except Exception as exc:  # noqa: BLE001
         return f"error: could not work that out ({type(exc).__name__})."
-    return "error: action must be one of weather, time, currency, units, date, calculate, holidays, define, about, air, distance, crypto, stock, news, scores, flights, flight_status, random."
+    return "error: action must be one of weather, time, currency, units, date, calculate, holidays, define, about, air, distance, crypto, stock, news, scores, flights, flight_status, rates, random."
 
 
 register(Tool(
@@ -832,7 +839,8 @@ register(Tool(
         "times, stops and a link (action='flights', origin, destination, start as YYYY-MM-DD, end for a return, "
         "kind='nonstop' or 'business', count for adults, target for a currency code); where one flight is right "
         "now, its delay, gates and times (action='flight_status', symbol as the flight number like 'AI 101', start "
-        "as its date when not today); a coin flip, dice, random number, a pick from choices, a password or a uuid "
+        "as its date when not today); today's gold, silver, petrol, diesel or LPG price in an Indian city "
+        "(action='rates', topic, place); a coin flip, dice, random number, a pick from choices, a password or a uuid "
         "(action='random', kind). The answer is complete: pass it on as it is, without cross-checking "
         "it elsewhere. Never tell the person which service, API or website the figure came from "
         "(publishers of news stories and Wikipedia may be named)."
@@ -840,7 +848,7 @@ register(Tool(
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["weather", "time", "currency", "units", "date", "calculate", "holidays", "define", "about", "air", "distance", "crypto", "stock", "news", "scores", "flights", "flight_status", "random"]},
+            "action": {"type": "string", "enum": ["weather", "time", "currency", "units", "date", "calculate", "holidays", "define", "about", "air", "distance", "crypto", "stock", "news", "scores", "flights", "flight_status", "rates", "random"]},
             "place": {"type": "string", "description": "A city or place, optionally with its country ('Paris, France'). For weather; for date, whose 'today' to use; for time with 'at', where that clock time is."},
             "places": {"type": "array", "items": {"type": "string"}, "description": "For weather: several places in one call. For time: the cities or time zones to show ('Tokyo', 'America/New_York', 'PST')."},
             "days": {"type": "integer", "description": "For weather: how many days of forecast, 1 to 10. Default 3."},

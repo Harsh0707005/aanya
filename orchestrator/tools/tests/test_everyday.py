@@ -293,3 +293,14 @@ def test_one_flights_live_status(monkeypatch):
     assert asked == ["https://www.flightstats.com/v2/flight-tracker/6E/2709"]
     assert "Delayed by 30m" in out and "actual Tue 15 Dec 22:55 IST" in out and "baggage belt 01" in out
     assert ev._everyday(action="flight_status", symbol="the flight").startswith("error:")
+
+
+def test_gold_and_fuel_rates_by_city(monkeypatch):
+    page = ('<meta name="description" content="Gold Rate in Surat Today (16 December 2026)"><div>22k Gold ₹ 12,540/gm Crude Oil $ 95.46 USD ₹ 93.98 Home Gold Rates '
+            "Today's gold price in Surat stands at ₹12,796 per gram for 24 karat gold (99.9% purity), ₹11,730 per gram for 22 karat gold (91.6% purity). Surat is known for diamonds.</div>")
+    asked = []
+    monkeypatch.setattr(ev, "_get_text", lambda u, params=None, ttl=0: asked.append(u) or page)
+    out = ev._everyday(action="rates", topic="gold", place="Surat")
+    assert asked == ["https://www.goodreturns.in/gold-rates/surat.html"]
+    assert "16 December 2026" in out and "₹12,796 per gram" in out and "12,540" not in out
+    assert ev._everyday(action="rates", topic="onions").startswith("error:")
