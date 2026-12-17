@@ -1,0 +1,49 @@
+name: Mobile Android check
+
+# Installs the phone app on an Android emulator, talks to a stand-in server and
+# uses a chat like a person would. Pictures of every step are kept as "shots".
+# Run:  gh workflow run mobile-android-check.yml   (or push to android-check)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [android-check]
+
+jobs:
+  chat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      EXPO_PUBLIC_API_URL: http://10.0.2.2:8099
+      EXPO_PUBLIC_AANYA_TOKEN: stand-in
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: mobile/package-lock.json }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - run: npm ci
+      - run: npx expo prebuild --platform android --no-install
+      - name: Let this build talk to the stand-in server
+        run: sed -i 's/<application /<application android:usesCleartextTraffic="true" /' android/app/src/main/AndroidManifest.xml
+      - name: Build
+        working-directory: mobile/android
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=x86_64 -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
+      - name: Allow hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          working-directory: mobile
+          script: bash scripts/android-chat-check.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots, path: mobile/shots, retention-days: 7 }
