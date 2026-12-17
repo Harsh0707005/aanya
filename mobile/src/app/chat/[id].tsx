@@ -297,6 +297,7 @@ export default function Chat() {
       setBusy(true);
       let id = cid;
       let partial = '';
+      let answered = false;
       const paint = (final?: Partial<Msg>) => {
         const body = partial;
         if (sending.current.get(replyKey)?.saved) return; // the saved copy is already shown
@@ -321,7 +322,6 @@ export default function Chat() {
         }
         const controller = new AbortController();
         abort.current = controller;
-        let answered = false;
         let sawTask = false;
         const wants: ConnectRequest[] = [];
         await askStream(
@@ -389,7 +389,8 @@ export default function Chat() {
           paint({ problem: true });
         }
       } catch (e: any) {
-        if (e?.name !== 'AbortError') {
+        // Losing the connection after the answer takes nothing back.
+        if (e?.name !== 'AbortError' && !answered) {
           partial = plainError(e);
           paint({ problem: true });
         }
@@ -490,11 +491,13 @@ export default function Chat() {
         }
         ListEmptyComponent={
           loading ? (
-            <View style={{ transform: [{ scaleY: -1 }] }}>
+            // The list turns these upright itself, differently on each phone. Setting a
+            // transform here replaced its own and mirrored the words on Android.
+            <View>
               <ChatSkeleton />
             </View>
           ) : (
-            <View style={{ alignItems: 'center', gap: space.md, paddingVertical: 80, transform: [{ scaleY: -1 }] }}>
+            <View style={{ alignItems: 'center', gap: space.md, paddingVertical: 80 }}>
               <Spark size={48} />
               <T v="title" style={{ textAlign: 'center' }}>What can I do for you?</T>
               <T v="callout" tone="ink3" style={{ textAlign: 'center', maxWidth: 280 }}>

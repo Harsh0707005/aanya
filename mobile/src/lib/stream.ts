@@ -10,6 +10,22 @@ export type StreamEvent =
   | { type: 'done' }
   | { type: string; [k: string]: any };
 
+// The server says something at least every second or two. Silence this long
+// means the connection died without telling us (a phone changing networks), and
+// without this the chat would wait forever with its send button off.
+const QUIET_MS = 40000;
+async function readOrGiveUp<T>(reader: { read: () => Promise<T>; cancel: () => Promise<void> }): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([reader.read(), new Promise<never>((_, no) => (timer = setTimeout(() => no(new ApiError('unreachable', 0)), QUIET_MS)))]);
+  } catch (e) {
+    reader.cancel().catch(() => {});
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // One turn. The server keeps the stream open after the answer while work it
 // started in the background is still going, so the result arrives here too.
 export async function askStream(
@@ -41,7 +57,7 @@ export async function askStream(
   const decoder = new TextDecoder();
   let buf = '';
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readOrGiveUp(reader);
     if (done) break;
     buf += decoder.decode(value, { stream: true });
     let cut: number;
