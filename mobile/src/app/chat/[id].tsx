@@ -42,7 +42,7 @@ function waitingLine(seconds: number, background: boolean) {
 const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; onConnected: (name: string) => void; onMenu: (m: Msg, e: GestureResponderEvent, box: any) => void }) {
   const t = useTheme();
   const reduced = useReducedMotion();
-  const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
+  const enter = item.fresh ? (reduced ? undefined : FadeInDown.duration(260)) : undefined;
   const box = useRef<any>(null);
   const hold = useCallback((e: GestureResponderEvent) => onMenu(item, e, box.current), [onMenu, item]);
   const { body, sources, tucked } = useMemo(() => (item.who === 'aanya' ? splitSources(item.text) : { body: item.text, sources: [], tucked: false }), [item.who, item.text]);
@@ -463,11 +463,11 @@ export default function Chat() {
             ))}
             {waiting ? (
               <View style={{ gap: 6 }}>
-              <Animated.View entering={FadeIn.duration(200)} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 }} accessibilityLiveRegion="polite">
+              <Animated.View entering={reduced ? undefined : FadeIn.duration(200)} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 }} accessibilityLiveRegion="polite">
                 <Spark size={26} live />
                 {using ? (
                   // Keyed by app and action so each new step fades in over the last.
-                  <Animated.View key={using.slug + using.action} entering={FadeIn.duration(220)} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 }}>
+                  <Animated.View key={using.slug + using.action} entering={reduced ? undefined : FadeIn.duration(220)} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 }}>
                     <AppLogo slug={using.slug} size={26} />
                     <T v="callout" tone="ink3" numberOfLines={1} style={{ flexShrink: 1 }}>
                       Using <T v="callout" style={{ fontWeight: '600' }}>{using.name}</T>
@@ -475,7 +475,7 @@ export default function Chat() {
                     </T>
                   </Animated.View>
                 ) : (
-                  <Animated.View key={(busy && making) || now || 'wait'} entering={FadeIn.duration(220)} style={{ flexShrink: 1 }}>
+                  <Animated.View key={(busy && making) || now || 'wait'} entering={reduced ? undefined : FadeIn.duration(220)} style={{ flexShrink: 1 }}>
                   <T v="callout" tone="ink3" numberOfLines={2}>
                     {(busy && making) || now || waitingLine(seconds, !busy && (background > 0 || remote))}
                     {seconds >= 8 ? <T v="callout" tone="ink3" style={{ fontVariant: ['tabular-nums'], opacity: 0.6 }}>{`  ${seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}`}</T> : null}
@@ -484,7 +484,7 @@ export default function Chat() {
                 )}
               </Animated.View>
               {found ? (
-                <Animated.View key={found} entering={FadeIn.duration(260)} style={{ paddingLeft: 36 }}>
+                <Animated.View key={found} entering={reduced ? undefined : FadeIn.duration(260)} style={{ paddingLeft: 36 }}>
                   <T v="callout" tone="ink2" numberOfLines={4}>{found}</T>
                 </Animated.View>
               ) : null}
@@ -521,7 +521,7 @@ export default function Chat() {
       />
       <Composer handle={composer} onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} bottom={keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6} />
       {over ? (
-        <Animated.View entering={FadeIn.duration(140)} pointerEvents="none"
+        <Animated.View entering={reduced ? undefined : FadeIn.duration(140)} pointerEvents="none"
           style={{ position: 'absolute', top: 8, left: 12, right: 12, bottom: 8, borderRadius: 24, borderWidth: 2, borderStyle: 'dashed', borderColor: t.ember, backgroundColor: t.bg + 'e6', alignItems: 'center', justifyContent: 'center', gap: space.sm }}>
           <Icon name="file" color={t.ember} size={38} weight={1.6} />
           <T v="heading">Drop it here</T>

@@ -53,7 +53,7 @@ export default function Today() {
     }, [load]),
   );
 
-  const enter = (i: number) => (reduced ? FadeIn.duration(180) : FadeInDown.duration(380).delay(i * 50));
+  const enter = (i: number) => (reduced ? undefined : FadeInDown.duration(380).delay(i * 50));
   const name = firstName(user);
 
   return (

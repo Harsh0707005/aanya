@@ -1,7 +1,7 @@
 import { Image } from 'expo-image';
 import { useEffect, useState } from 'react';
 import { View } from 'react-native';
-import Animated, { FadeIn } from 'react-native-reanimated';
+import Animated, { FadeIn, useReducedMotion } from 'react-native-reanimated';
 import { api, plainError } from '@/lib/api';
 import { connectApp, isConnected, liveAccounts, logoFor, type AppInfo, type ConnectRequest } from '@/lib/apps';
 import { EASE_OUT, radius, space, useTheme } from '@/theme';
@@ -21,6 +21,7 @@ export function AppLogo({ slug, logo, size = 44 }: { slug: string; logo?: string
 // signs in inside the app; when it lands, the card says so and she continues.
 export function ConnectCard({ req, onConnected }: { req: ConnectRequest; onConnected?: (name: string) => void }) {
   const t = useTheme();
+  const reduced = useReducedMotion();
   const [phase, setPhase] = useState<'idle' | 'waiting' | 'done'>('idle');
   const [note, setNote] = useState('');
 
@@ -59,7 +60,7 @@ export function ConnectCard({ req, onConnected }: { req: ConnectRequest; onConne
 
   const done = phase === 'done';
   return (
-    <Animated.View entering={FadeIn.duration(220)} style={{ backgroundColor: t.surface, borderRadius: radius.lg, borderWidth: 1, borderColor: t.line, padding: space.md, gap: space.sm }}>
+    <Animated.View entering={reduced ? undefined : FadeIn.duration(220)} style={{ backgroundColor: t.surface, borderRadius: radius.lg, borderWidth: 1, borderColor: t.line, padding: space.md, gap: space.sm }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
         <AppLogo slug={req.slug} />
         <View style={{ flex: 1, gap: 1 }}>

@@ -96,18 +96,40 @@ menu('menu-with-keyboard')
 adb('shell', 'input', 'keyevent', '4') if keyboard_top() < H else None
 time.sleep(1.5)
 menu('menu')
+
+# An older chat with a lot in it: the case people reported losing the box in.
+adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', "'aanya://chat/old?title=Finding%20emails%20in%20archive'", 'app.aanya.mobile'); time.sleep(6)
+b = look('old-chat')
+def away():
+    if keyboard_top() < H: adb('shell', 'input', 'keyevent', '4'); time.sleep(1.5)
+def home():
+    adb('shell', 'input', 'keyevent', '3'); time.sleep(7)
+    adb('shell', 'am', 'start', '-W', '-n', 'app.aanya.mobile/.MainActivity'); time.sleep(3)
+for name, words, then in (('long', 'another long one', None), ('keyboard-away-early', 'a long one please', away), ('left-the-app', 'one more long one', home), ('late-result', 'tell me later', None), ('late-result-away', 'tell me later again', away)):
+    if not b: break
+    tap(b); time.sleep(2)
+    b, _ = box()
+    if not b: bad.append(f'old-{name}: box gone on focus'); look(f'old-{name}-focus'); break
+    send(words, b)
+    if then: then()
+    time.sleep(12)
+    b = look(f'old-{name}')
+for _ in range(3): adb('shell', 'input', 'swipe', '500', '700', '500', '1250', '150')
+time.sleep(1); look('old-scrolled-up')
+away(); look('old-keyboard-away')
+
 adb('shell', 'input', 'keyevent', '3'); time.sleep(2)
 adb('shell', 'am', 'start', '-W', '-n', 'app.aanya.mobile/.MainActivity'); time.sleep(3)
 look('back-from-home')
 
 # First launch with no connection: the sign-in page has to be readable, with
 # the phone's animations on and off.
-for scale in ('1', '0'):
+for scale in ('1', '0', '0', '0'):
     for k in ('window_animation_scale', 'transition_animation_scale', 'animator_duration_scale'): adb('shell', 'settings', 'put', 'global', k, scale)
     adb('shell', 'pm', 'clear', 'app.aanya.mobile')
     adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'enable'); time.sleep(2)
     adb('shell', 'am', 'start', '-W', '-n', 'app.aanya.mobile/.MainActivity'); time.sleep(16)
-    name = f'sign-in-animations-{scale}'
+    name = f'sign-in-animations-{"on" if scale == "1" else "off"}'
     look(name, check=False)
     ok = bool(where('Sign in'))
     print(f'  sign-in page: {"ok" if ok else "BLANK"}', flush=True)

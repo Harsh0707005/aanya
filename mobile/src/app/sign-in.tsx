@@ -27,7 +27,9 @@ export default function SignIn() {
   const passRef = useRef<any>(null);
 
   const field = { height: 54, borderRadius: radius.md, backgroundColor: t.surface, paddingHorizontal: space.lg, fontSize: 17, color: t.ink, borderWidth: 1, borderColor: t.line };
-  const enter = (i: number) => (reduced ? FadeIn.duration(200) : FadeInDown.duration(420).delay(60 + i * 55));
+  // Nothing to run when the phone's animations are off: an entrance that never
+  // starts leaves what it was bringing in invisible.
+  const enter = (i: number) => (reduced ? undefined : FadeInDown.duration(420).delay(60 + i * 55));
 
   async function submit() {
     if (busy) return;
