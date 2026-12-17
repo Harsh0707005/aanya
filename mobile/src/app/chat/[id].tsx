@@ -448,8 +448,7 @@ export default function Chat() {
       <Intake style={{ flex: 1 }} onFiles={(f) => composer.current?.add(f)} onLoading={(on) => composer.current?.busyWith(on)} onOver={setOver}>
       <FlatList
         inverted
-        // Takes the room that is left, whatever it holds. Sized by its contents, a
-        // long reply pushed the message box off the screen on Android.
+        // The room left over by the message box, whatever the chat holds.
         style={{ flex: 1 }}
         data={data}
         keyExtractor={(m) => m.key}

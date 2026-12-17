@@ -74,13 +74,18 @@ class IntakeView(context: Context, appContext: AppContext) : ExpoView(context, a
   private val ready = java.util.WeakHashMap<View, Boolean>()
 
   init {
+    // Otherwise anything reaching past its own edge (a menu above the box) is cut off.
+    clipChildren = false
     setOnDragListener { _, e -> onDragged(e) }
   }
 
   // The text box is created by React Native after this view; it is told that it
   // takes files too, which covers paste, the keyboard's pictures, and drops on it.
+  //
+  // super.onLayout is left out on purpose: this is a LinearLayout underneath, and
+  // it would line the children up side by side over the places React Native has
+  // already given them. That put the message box off the screen in long chats.
   override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-    super.onLayout(changed, l, t, r, b)
     prepare(this)
   }
 

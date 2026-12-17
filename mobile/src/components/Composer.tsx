@@ -208,8 +208,7 @@ export function Composer({
 
   return (
     // The menu is part of this view, which reaches up over the chat while it is
-    // open. Hung outside its edge instead, Android cuts it off. flexShrink keeps a
-    // long chat above from squeezing the box away.
+    // open, so no container can cut it off.
     <View
       pointerEvents="box-none"
       style={{ flexShrink: 0, paddingHorizontal: space.md, paddingTop: space.sm, paddingBottom: space.sm + bottom, gap: 6, marginTop: menu ? -(MENU_HEIGHT + 6) : 0 }}>
