@@ -23,10 +23,17 @@ def box():
     return None, x
 
 def keyboard_top():
-    d = adb('shell', 'dumpsys', 'window', 'InputMethod')
-    if 'mInputShown=true' not in adb('shell', 'dumpsys', 'input_method'): return H
-    t = [int(y) for y in re.findall(r'(?:touchable region|mGivenContentInsets|contentInsets)=?.*?\[\d+,(\d+)\]', d) if int(y) > H // 4]
-    return min(t) if t else H
+    """Where the keyboard starts on screen; the bottom of the screen when it is away."""
+    d = adb('shell', 'dumpsys', 'window')
+    for line in d.splitlines():
+        if re.search(r'type=ime\b', line) and 'visible=true' in line:
+            m = re.search(r'frame=\[\d+,(\d+)\]\[\d+,(\d+)\]', line)
+            if m and H // 4 < int(m[1]) < int(m[2]): return int(m[1])
+    return H
+
+def where(label, xml=None):
+    m = re.search(rf'(?:text|content-desc)="{re.escape(label)}"[^>]*bounds="\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]"', xml or box()[1])
+    return tuple(map(int, m.groups())) if m else None
 
 def look(name, check=True):
     global n
@@ -42,10 +49,18 @@ def look(name, check=True):
 
 def tap(b): adb('shell', 'input', 'tap', str((b[0] + b[2]) // 2), str((b[1] + b[3]) // 2))
 def send(words, b):
-    adb('shell', 'input', 'text', words.replace(' ', '%s')); time.sleep(1.5)
-    b, _ = box()
-    # the send button sits at the right end of the box's last line
-    adb('shell', 'input', 'tap', str(W - int(W * .075)), str(b[3] - 50)) if b else None
+    for _ in range(3):
+        adb('shell', 'input', 'text', words.replace(' ', '%s')); time.sleep(2.5)
+        go = where('Send')
+        if go: return tap(go)
+        tap(b); time.sleep(1)
+    bad.append(f'could not type: {words}')
+
+# A phone that has just started has no network for a while.
+for _ in range(60):
+    if 'ok' in adb('shell', 'curl -s -m 3 -o /dev/null http://10.0.2.2:8099/health && echo ok || (echo | nc -w 3 10.0.2.2 8099 && echo ok)'): break
+    time.sleep(2)
+else: print('no network on the emulator', flush=True)
 
 adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', 'aanya://chat/new', 'app.aanya.mobile')
 time.sleep(14)
@@ -84,5 +99,20 @@ menu('menu')
 adb('shell', 'input', 'keyevent', '3'); time.sleep(2)
 adb('shell', 'am', 'start', '-W', '-n', 'app.aanya.mobile/.MainActivity'); time.sleep(3)
 look('back-from-home')
+
+# First launch with no connection: the sign-in page has to be readable, with
+# the phone's animations on and off.
+for scale in ('1', '0'):
+    for k in ('window_animation_scale', 'transition_animation_scale', 'animator_duration_scale'): adb('shell', 'settings', 'put', 'global', k, scale)
+    adb('shell', 'pm', 'clear', 'app.aanya.mobile')
+    adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'enable'); time.sleep(2)
+    adb('shell', 'am', 'start', '-W', '-n', 'app.aanya.mobile/.MainActivity'); time.sleep(16)
+    name = f'sign-in-animations-{scale}'
+    look(name, check=False)
+    ok = bool(where('Sign in'))
+    print(f'  sign-in page: {"ok" if ok else "BLANK"}', flush=True)
+    if not ok: bad.append(name)
+    adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'disable')
+print('problems:', bad)
 print('crashes:', adb('logcat', '-d', '-b', 'crash')[-3000:])
 sys.exit(1 if bad else 0)

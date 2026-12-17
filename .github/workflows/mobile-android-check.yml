@@ -10,11 +10,18 @@ on:
       compare:
         description: Also check this older commit (the full id), to see what changed
         required: false
+      apk_run:
+        description: Use the apps built by this earlier run instead of building
+        required: false
+      refs:
+        description: 'With apk_run: the commits to check, as a JSON list'
+        required: false
   push:
     branches: [android-check]
 
 jobs:
   build:
+    if: ${{ !inputs.apk_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -47,16 +54,18 @@ jobs:
   # Its own machine: the build leaves too little disk for an emulator.
   chat:
     needs: build
+    if: ${{ always() && (inputs.apk_run || needs.build.result == 'success') }}
+    permissions: { contents: read, actions: read }
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        ref: ${{ fromJSON(inputs.compare && format('["{0}","{1}"]', github.sha, inputs.compare) || format('["{0}"]', github.sha)) }}
+        ref: ${{ fromJSON(inputs.refs || inputs.compare && format('["{0}","{1}"]', github.sha, inputs.compare) || format('["{0}"]', github.sha)) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: "apk-${{ matrix.ref }}", path: mobile/apk }
+        with: { name: "apk-${{ matrix.ref }}", path: mobile/apk, run-id: "${{ inputs.apk_run || github.run_id }}", github-token: "${{ github.token }}" }
       - name: Make room, and allow hardware acceleration
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk
@@ -69,6 +78,7 @@ jobs:
           arch: x86_64
           target: google_apis
           profile: pixel_6
+          disable-animations: false
           working-directory: mobile
           script: bash scripts/android-chat-check.sh
       - uses: actions/upload-artifact@v4
