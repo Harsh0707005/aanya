@@ -448,6 +448,9 @@ export default function Chat() {
       <Intake style={{ flex: 1 }} onFiles={(f) => composer.current?.add(f)} onLoading={(on) => composer.current?.busyWith(on)} onOver={setOver}>
       <FlatList
         inverted
+        // Takes the room that is left, whatever it holds. Sized by its contents, a
+        // long reply pushed the message box off the screen on Android.
+        style={{ flex: 1 }}
         data={data}
         keyExtractor={(m) => m.key}
         keyboardDismissMode="interactive"
@@ -516,9 +519,7 @@ export default function Chat() {
         onEndReachedThreshold={0.6}
         ListFooterComponent={hasOlder ? <View style={{ alignItems: 'center', paddingVertical: space.md }}><Spark size={24} live /></View> : undefined}
       />
-      <View style={{ paddingBottom: keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6 }}>
-        <Composer handle={composer} onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} />
-      </View>
+      <Composer handle={composer} onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} bottom={keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6} />
       {over ? (
         <Animated.View entering={FadeIn.duration(140)} pointerEvents="none"
           style={{ position: 'absolute', top: 8, left: 12, right: 12, bottom: 8, borderRadius: 24, borderWidth: 2, borderStyle: 'dashed', borderColor: t.ember, backgroundColor: t.bg + 'e6', alignItems: 'center', justifyContent: 'center', gap: space.sm }}>

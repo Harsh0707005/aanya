@@ -62,6 +62,25 @@ for i, words in enumerate(['hello there', 'write a long plan', 'thanks']):
     time.sleep(1.5)
     b = look(f'{i}-keyboard-away')
     if b: tap(b); time.sleep(2)
+
+# The + menu, with and without the keyboard: every choice has to be in full view.
+def menu(name):
+    b, _ = box()
+    if not b: return
+    plus = (int(W * .105), b[3] - 50)
+    adb('shell', 'input', 'tap', *map(str, plus)); time.sleep(1.5)
+    look(name)
+    x = box()[1]
+    for word in ('Photos', 'Files', 'Paste'):
+        m = re.search(rf'(?:text|content-desc)="{word}"[^>]*bounds="\[\d+,(\d+)\]\[\d+,(\d+)\]"', x)
+        ok = bool(m) and int(m[2]) - int(m[1]) > 30
+        print(f'  {word}: {m.groups() if m else None} {"ok" if ok else "CUT OFF"}', flush=True)
+        if not ok: bad.append(f'{name}/{word}')
+    adb('shell', 'input', 'tap', *map(str, plus)); time.sleep(1)
+menu('menu-with-keyboard')
+adb('shell', 'input', 'keyevent', '4') if keyboard_top() < H else None
+time.sleep(1.5)
+menu('menu')
 adb('shell', 'input', 'keyevent', '3'); time.sleep(2)
 adb('shell', 'am', 'start', '-W', '-n', 'app.aanya.mobile/.MainActivity'); time.sleep(3)
 look('back-from-home')

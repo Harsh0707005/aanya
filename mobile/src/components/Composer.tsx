@@ -28,6 +28,7 @@ export function Composer({
   initial = '',
   autoFocus,
   placeholder = 'Ask aanya',
+  bottom = 0,
   context,
   onClearContext,
 }: {
@@ -41,6 +42,7 @@ export function Composer({
   initial?: string;
   autoFocus?: boolean;
   placeholder?: string;
+  bottom?: number; // room left under the box, for the phone's own bar
 }) {
   const t = useTheme();
   const [text, setText] = useState(initial);
@@ -205,7 +207,50 @@ export function Composer({
   }
 
   return (
-    <View style={{ paddingHorizontal: space.md, paddingTop: space.sm, paddingBottom: space.sm, gap: 6 }}>
+    // The menu is part of this view, which reaches up over the chat while it is
+    // open. Hung outside its edge instead, Android cuts it off. flexShrink keeps a
+    // long chat above from squeezing the box away.
+    <View
+      pointerEvents="box-none"
+      style={{ flexShrink: 0, paddingHorizontal: space.md, paddingTop: space.sm, paddingBottom: space.sm + bottom, gap: 6, marginTop: menu ? -(MENU_HEIGHT + 6) : 0 }}>
+      {menu ? (
+        <Animated.View
+          accessibilityViewIsModal
+          style={
+            {
+              alignSelf: 'flex-start',
+              height: MENU_HEIGHT,
+              minWidth: 210,
+              paddingVertical: 6,
+              borderRadius: 20,
+              backgroundColor: t.surface,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: t.line,
+              shadowColor: '#000',
+              shadowOpacity: 0.14,
+              shadowRadius: 18,
+              shadowOffset: { width: 0, height: 8 },
+              elevation: 8,
+              transformOrigin: 'left bottom',
+              animationName: { from: { opacity: 0, transform: [{ scale: 0.95 }] }, to: { opacity: 1, transform: [{ scale: 1 }] } },
+              animationDuration: 160,
+              animationTimingFunction: EASE_OUT,
+            } as any
+          }>
+          {(
+            [
+              ['Photos', 'photo', pickPhotos],
+              ['Files', 'file', pickFiles],
+              ['Paste', 'paste', paste],
+            ] as const
+          ).map(([label, icon, run]) => (
+            <Press key={label} dim haptic="select" onPress={choose(run)} accessibilityRole="menuitem" style={{ height: 48, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+              <Icon name={icon} color={t.ink} size={22} weight={1.8} />
+              <T style={{ fontWeight: '500' }}>{label}</T>
+            </Press>
+          ))}
+        </Animated.View>
+      ) : null}
       {note ? (
         <T v="caption" tone="ink3" style={{ paddingHorizontal: space.sm }}>
           {note}
@@ -301,45 +346,6 @@ export function Composer({
           </Animated.View>
         </View>
       </View>
-      {menu ? (
-        <Animated.View
-          accessibilityViewIsModal
-          style={
-            {
-              position: 'absolute',
-              left: space.md,
-              bottom: '100%',
-              minWidth: 210,
-              paddingVertical: 6,
-              borderRadius: 20,
-              backgroundColor: t.surface,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: t.line,
-              shadowColor: '#000',
-              shadowOpacity: 0.14,
-              shadowRadius: 18,
-              shadowOffset: { width: 0, height: 8 },
-              elevation: 8,
-              transformOrigin: 'left bottom',
-              animationName: { from: { opacity: 0, transform: [{ scale: 0.95 }] }, to: { opacity: 1, transform: [{ scale: 1 }] } },
-              animationDuration: 160,
-              animationTimingFunction: EASE_OUT,
-            } as any
-          }>
-          {(
-            [
-              ['Photos', 'photo', pickPhotos],
-              ['Files', 'file', pickFiles],
-              ['Paste', 'paste', paste],
-            ] as const
-          ).map(([label, icon, run]) => (
-            <Press key={label} dim haptic="select" onPress={choose(run)} accessibilityRole="menuitem" style={{ height: 48, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 14 }}>
-              <Icon name={icon} color={t.ink} size={22} weight={1.8} />
-              <T style={{ fontWeight: '500' }}>{label}</T>
-            </Press>
-          ))}
-        </Animated.View>
-      ) : null}
       {/* Tap an attachment to see it properly before sending, and to take it off. */}
       <Modal visible={!!viewing} transparent animationType="fade" onRequestClose={() => setViewing(null)} statusBarTranslucent>
         <View style={{ flex: 1, backgroundColor: 'rgba(8,9,12,0.94)', paddingTop: insets.top + 8, paddingBottom: insets.bottom + 16 }}>
@@ -373,6 +379,7 @@ export function Composer({
   );
 }
 
+const MENU_HEIGHT = 48 * 3 + 14;
 const LINE = 22;
 const PAD = 9;
 const MIN_HEIGHT = LINE + PAD * 2;
