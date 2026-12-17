@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       compare:
-        description: Also check this older commit, to see what changed
+        description: Also check this older commit (the full id), to see what changed
         required: false
   push:
     branches: [android-check]
