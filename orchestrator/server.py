@@ -2320,12 +2320,55 @@ def monitor_runs() -> dict:
         row["created_at"] = getattr(t, "created_at", None)
         row["started_at"] = getattr(t, "started_at", None)
         row["finished_at"] = ended
+        # Which monitor this run belongs to: every run of one schedule (or one
+        # watcher) carries the same title, so the app shows them as one thread.
+        row["monitor_key"] = f"{t.source_kind}:{t.title}"
         if scrub:
             row = public_surface.scrub_task_summary(row)
             row["request"] = public_surface.scrub_answer(row.get("request") or "")
         runs.append(row)
     runs.sort(key=lambda r: (r["status"] in ("done", "failed", "cancelled"), -(r.get("created_at") or 0)))
     return {"runs": runs}
+
+
+def _monitor_request_text(text: str) -> str:
+    """What a monitor was asked, without what the runner appends to it."""
+    return re.split(r"\n\s*\n(?:Precheck result|\[Repeated work\])", text or "")[0].strip()
+
+
+@app.get("/monitors/thread", dependencies=[Depends(_require_auth)])
+def monitor_thread(key: str, limit: int = 30) -> dict:
+    """Earlier runs of ONE monitor, oldest first, so the app can show all of a
+    monitor's runs as one conversation. `key` is a run's `monitor_key` from
+    GET /monitors/runs ("schedule:<title>" or "watcher:<title>")."""
+    from .tasks import store as task_store
+
+    kind, _, title = (key or "").partition(":")
+    if kind not in ("schedule", "watcher") or not title:
+        raise HTTPException(status_code=400, detail="key must be schedule:<title> or watcher:<title>")
+    scrub = public_surface.should_scrub()
+    runs = []
+    for r in reversed(task_store.monitor_runs(kind, title, limit=limit)):
+        def _ts(v):
+            return v.timestamp() if hasattr(v, "timestamp") else v
+        row = {
+            "id": r.get("local_id"),
+            "key": r.get("id"),
+            "title": r.get("title"),
+            "status": r.get("status"),
+            "result": r.get("result"),
+            "error": r.get("error"),
+            "request": _monitor_request_text(r.get("request") or ""),
+            "created_at": _ts(r.get("created_at")),
+            "started_at": _ts(r.get("started_at")),
+            "finished_at": _ts(r.get("finished_at")),
+            "source_kind": kind,
+        }
+        if scrub:
+            row["result"] = public_surface.scrub_answer(row.get("result") or "") or row.get("result")
+            row["request"] = public_surface.scrub_answer(row.get("request") or "")
+        runs.append(row)
+    return {"key": key, "runs": runs}
 
 
 @app.get("/monitors", dependencies=[Depends(_require_auth)])

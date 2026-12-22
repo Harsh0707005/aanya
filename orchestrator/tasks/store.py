@@ -392,6 +392,37 @@ def recent_tasks(
         conn.close()
 
 
+def monitor_runs(source_kind: str, title: str, limit: int = 30) -> list[dict]:
+    """One monitor's earlier runs, newest first: every durable task row whose
+    source is ``<source_kind>:<local id>:<title>``. A schedule's runs all carry
+    the schedule's title and a watcher's all carry "Watcher: <name>", so the
+    title names the monitor (schedules/store.runs_for groups the same way).
+    Scoped to the caller. [] on an unreachable store."""
+    if source_kind not in ("schedule", "watcher") or not title:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        clause, params = user_scope.scope_clause()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, pid, local_id, source, title, request, status, result, "
+                "error, review, rechecked, created_at, started_at, finished_at, resumed_from, "
+                "archived_at, archived_reason "
+                "FROM tasks WHERE source LIKE %s AND substring(source from '^[^:]*:[^:]*:(.*)$') = %s "
+                f"AND ({clause}) ORDER BY created_at DESC, id DESC LIMIT %s",
+                (f"{source_kind}:%", title, *params, max(1, min(int(limit), 200))),
+            )
+            rows = cur.fetchall()
+        return [_row_to_dict(r) for r in rows]
+    except Exception as exc:
+        print(f"[tasks.store] warning: failed to read monitor runs: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
 def highest_local_number() -> int:
     """The largest N among every saved "tN" id, whoever's and whenever. A new
     process starts counting above it, so an id never names two tasks: before

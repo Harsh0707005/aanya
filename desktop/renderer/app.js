@@ -3997,8 +3997,9 @@
       state.monitorRuns.set(r.id, r);
     }
     for (const id of [...state.monitorRuns.keys()]) {
-      // Keep the one being viewed even after it leaves the list.
-      if (!ids.has(id) && id !== state.monitorView) state.monitorRuns.delete(id);
+      // Keep the runs of the monitor being viewed even after they leave the list.
+      const r = state.monitorRuns.get(id);
+      if (!ids.has(id) && !(r && monitorKeyOf(r) === state.monitorView)) state.monitorRuns.delete(id);
     }
     renderMonitorRuns();
     if (state.monitorView) updateMonitorView();
@@ -4013,21 +4014,53 @@
     return secs >= 60 ? `running · ${Math.floor(secs / 60)}m` : 'running';
   }
 
+  // Every run of one monitor carries the same key (its schedule or watcher),
+  // so a monitor is ONE thread in the sidebar, not one entry per run.
+  function monitorKeyOf(r) {
+    return r.monitor_key || `${r.source_kind || 'schedule'}:${r.title || r.id}`;
+  }
+
+  // Runs grouped by monitor, newest activity first. Each group's `latest` is
+  // what the sidebar row shows (a running one wins over a finished one).
+  function monitorGroups() {
+    const groups = new Map();
+    for (const r of state.monitorRuns.values()) {
+      const key = monitorKeyOf(r);
+      let g = groups.get(key);
+      if (!g) { g = { key, runs: [] }; groups.set(key, g); }
+      g.runs.push(r);
+    }
+    for (const g of groups.values()) {
+      g.runs.sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+      const running = g.runs.filter((r) => !MONITOR_TERMINAL.has(String(r.status || '').toLowerCase()));
+      g.latest = running.length ? running[running.length - 1] : g.runs[g.runs.length - 1];
+      g.at = Math.max(...g.runs.map((r) => r.finished_at || r.started_at || r.created_at || 0));
+    }
+    return [...groups.values()].sort((a, b) => {
+      const ar = !MONITOR_TERMINAL.has(String(a.latest.status || '').toLowerCase());
+      const br = !MONITOR_TERMINAL.has(String(b.latest.status || '').toLowerCase());
+      if (ar !== br) return ar ? -1 : 1;
+      return b.at - a.at;
+    });
+  }
+
   function renderMonitorRuns() {
     const box = $('#monitor-runs');
     if (!box) return;
-    const runs = [...state.monitorRuns.values()];
-    box.hidden = !runs.length;
-    if (!runs.length) { box.innerHTML = ''; return; }
-    const anyRunning = runs.some((r) => !MONITOR_TERMINAL.has(String(r.status || '').toLowerCase()));
+    const groups = monitorGroups();
+    box.hidden = !groups.length;
+    if (!groups.length) { box.innerHTML = ''; return; }
+    const anyRunning = groups.some((g) => !MONITOR_TERMINAL.has(String(g.latest.status || '').toLowerCase()));
     const html = `<div class="mr-head">${anyRunning ? 'Monitors running' : 'Monitors'}</div>`
-      + runs.map((r) => {
+      + groups.map((g) => {
+        const r = g.latest;
         const st = String(r.status || '').toLowerCase();
         const cls = MONITOR_TERMINAL.has(st) ? (st === 'done' ? 'is-done' : 'is-failed') : 'is-running';
-        return `<button type="button" class="mr-item ${cls}${r.id === state.monitorView ? ' active' : ''}" data-run="${escapeHtml(r.id)}">`
+        const count = g.runs.length > 1 ? ` · ${g.runs.length} runs` : '';
+        return `<button type="button" class="mr-item ${cls}${g.key === state.monitorView ? ' active' : ''}" data-run="${escapeHtml(g.key)}">`
           + `<span class="mr-dot" aria-hidden="true"></span>`
           + `<span class="mr-title">${escapeHtml(r.title || 'Monitor')}</span>`
-          + `<span class="mr-meta">${escapeHtml(monitorRunMeta(r))}</span></button>`;
+          + `<span class="mr-meta">${escapeHtml(monitorRunMeta(r) + count)}</span></button>`;
       }).join('');
     if (window.AanyaMorph) window.AanyaMorph.morph(box, html); else box.innerHTML = html;
     if (!box._wired) {
@@ -4057,13 +4090,82 @@
     renderMonitorRuns();
   }
 
-  function openMonitorRun(id) {
-    const run = state.monitorRuns.get(id);
-    if (!run) return;
+  function monitorRunTime(r) {
+    const t = r.started_at || r.created_at;
+    if (!t) return '';
+    const d = new Date(t * 1000);
+    const today = new Date();
+    const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    return d.toDateString() === today.toDateString()
+      ? time
+      : `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${time}`;
+  }
+
+  // One run of the monitor in its thread: a time divider, then aanya's reply.
+  function addMonitorRunEntry(mv, run) {
+    const id = String(run.id);
+    if (mv.entries.has(id)) return mv.entries.get(id);
+    const wrap = document.createElement('div');
+    wrap.className = 'exchange monitor-run';
+    wrap.dataset.run = id;
+    wrap.dataset.at = String(run.created_at || 0);
+    const when = document.createElement('div');
+    when.className = 'monitor-run-time';
+    when.textContent = monitorRunTime(run);
+    const asst = document.createElement('div');
+    asst.className = 'msg msg-assistant';
+    asst.appendChild(assistantHead());
+    const wl = new AanyaWorkLog.WorkLog({ startedAt: (run.started_at || run.created_at || Date.now() / 1000) * 1000 });
+    asst.appendChild(wl.el);
+    asst._wl = wl;
+    const ans = document.createElement('div');
+    ans.className = 'answer';
+    asst.appendChild(ans);
+    asst._answerEl = ans;
+    wrap.append(when, asst);
+    // Keep the runs in time order even when history arrives after live runs.
+    const after = [...mv.thread.querySelectorAll('.monitor-run')]
+      .find((el) => Number(el.dataset.at) > (run.created_at || 0));
+    mv.thread.insertBefore(wrap, after || null);
+    const entry = { wl, asst, seen: 0, finished: false };
+    mv.entries.set(id, entry);
+    return entry;
+  }
+
+  function fillMonitorRun(entry, run) {
+    const lines = (run.recent_activity || []).map((a) => a.message || '').filter(Boolean);
+    if (lines.length < entry.seen) entry.seen = 0; // the log was trimmed: start over
+    for (const raw of lines.slice(entry.seen)) {
+      const text = AanyaPlain.publicLine(raw);
+      if (text) entry.wl.step(parseActivityStep(text, null), text, null);
+    }
+    entry.seen = lines.length;
+    const st = String(run.status || '').toLowerCase();
+    const ended = MONITOR_TERMINAL.has(st) || st === 'interrupted' || st === 'archived';
+    if (ended && !entry.finished) {
+      entry.finished = true;
+      entry.wl.answered();
+      const body = st === 'done'
+        ? (run.result || 'Finished.')
+        : (st === 'cancelled' ? 'This run was stopped.'
+          : (st === 'interrupted' || st === 'archived') ? 'This run was cut off before it finished.'
+          : `This run didn’t finish: ${run.error || 'something went wrong'}`);
+      setAnswer(entry.asst._answerEl, body);
+      if (Array.isArray(run.attachments) && run.attachments.length) addFiles(entry.asst, run.attachments);
+      finishThoughts(entry.asst, true);
+    } else if (!ended && !lines.length) {
+      entry.wl.setLive('Starting', '', '');
+    }
+  }
+
+  function openMonitorRun(key) {
+    const g = monitorGroups().find((x) => x.key === key);
+    if (!g) return;
+    const run = g.latest;
     leaveOfficeForChat();
     state.viewToken += 1;
     state.currentId = null;
-    state.monitorView = id;
+    state.monitorView = key;
     renderConvoList();
     renderMonitorRuns();
     $('#chat-title').textContent = run.title || 'Monitor';
@@ -4073,8 +4175,9 @@
     inner.innerHTML = '';
     inner.dataset.conv = '';
     syncLiveTail();
-    const exchange = document.createElement('div');
-    exchange.className = 'exchange monitor-thread';
+    // What the monitor does, once at the top; then every run in order.
+    const head = document.createElement('div');
+    head.className = 'exchange monitor-thread';
     const user = document.createElement('div');
     user.className = 'msg msg-user monitor-brief';
     const tag = document.createElement('div');
@@ -4085,47 +4188,37 @@
     const brief = String(run.request || run.title || '').trim();
     bubble.textContent = brief.length > 900 ? brief.slice(0, 899) + '…' : brief;
     user.append(tag, bubble);
-    const asst = document.createElement('div');
-    asst.className = 'msg msg-assistant';
-    asst.appendChild(assistantHead());
-    const wl = new AanyaWorkLog.WorkLog({ startedAt: run.started_at ? run.started_at * 1000 : Date.now() });
-    asst.appendChild(wl.el);
-    asst._wl = wl;
-    const ans = document.createElement('div');
-    ans.className = 'answer';
-    asst.appendChild(ans);
-    asst._answerEl = ans;
-    exchange.append(user, asst);
-    inner.appendChild(exchange);
-    state._mv = { id, wl, asst, seen: 0, finished: false };
+    head.appendChild(user);
+    const thread = document.createElement('div');
+    thread.className = 'monitor-runs-thread';
+    inner.append(head, thread);
+    const mv = { key, thread, entries: new Map() };
+    state._mv = mv;
     updateMonitorView();
     scrollToBottom(true);
+    loadMonitorHistory(mv);
+  }
+
+  // Earlier runs of this monitor (finished before the live list's window)
+  // come from saved history, so the thread shows the whole conversation.
+  async function loadMonitorHistory(mv) {
+    let res;
+    try { res = await api('GET', `/monitors/thread?key=${encodeURIComponent(mv.key)}&limit=30`); } catch { return; }
+    if (state._mv !== mv) return;
+    const live = new Set(monitorGroups().find((x) => x.key === mv.key)?.runs.map((r) => String(r.id)) || []);
+    for (const r of (res && res.runs) || []) {
+      if (!r || r.id == null || live.has(String(r.id)) || mv.entries.has(String(r.id))) continue;
+      fillMonitorRun(addMonitorRunEntry(mv, r), r);
+    }
+    maybeScroll();
   }
 
   function updateMonitorView() {
     const mv = state._mv;
-    const run = mv && state.monitorRuns.get(mv.id);
-    if (!mv || !run || state.monitorView !== mv.id) return;
-    const lines = (run.recent_activity || []).map((a) => a.message || '').filter(Boolean);
-    if (lines.length < mv.seen) mv.seen = 0; // the log was trimmed: start over
-    for (const raw of lines.slice(mv.seen)) {
-      const text = AanyaPlain.publicLine(raw);
-      if (text) mv.wl.step(parseActivityStep(text, null), text, null);
-    }
-    mv.seen = lines.length;
-    const st = String(run.status || '').toLowerCase();
-    if (MONITOR_TERMINAL.has(st) && !mv.finished) {
-      mv.finished = true;
-      mv.wl.answered();
-      const body = st === 'done'
-        ? (run.result || 'Finished.')
-        : (st === 'cancelled' ? 'This run was stopped.' : `This run didn’t finish: ${run.error || 'something went wrong'}`);
-      setAnswer(mv.asst._answerEl, body);
-      if (Array.isArray(run.attachments) && run.attachments.length) addFiles(mv.asst, run.attachments);
-      finishThoughts(mv.asst, true);
-    } else if (!MONITOR_TERMINAL.has(st) && !lines.length) {
-      mv.wl.setLive('Starting', '', '');
-    }
+    if (!mv || state.monitorView !== mv.key) return;
+    const g = monitorGroups().find((x) => x.key === mv.key);
+    if (!g) return;
+    for (const run of g.runs) fillMonitorRun(addMonitorRunEntry(mv, run), run);
     maybeScroll();
   }
 

@@ -4196,3 +4196,10 @@ body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { 
 /* Text-only buttons get a taller hit area without moving anything. */
 .mm-linkbtn, .ln-linkbtn, .mm-src-link { position: relative; }
 .mm-linkbtn::after, .ln-linkbtn::after, .mm-src-link::after { content: ""; position: absolute; inset: -5px -3px; }
+
+/* A monitor's runs, one after another in the same thread. */
+.monitor-run-time {
+  display: flex; align-items: center; gap: 10px; margin: 18px 0 8px;
+  font-size: 11.5px; color: var(--text-faint); font-variant-numeric: tabular-nums;
+}
+.monitor-run-time::before, .monitor-run-time::after { content: ""; flex: 1; height: 1px; background: var(--line-soft); }

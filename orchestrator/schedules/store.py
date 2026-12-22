@@ -435,7 +435,7 @@ def get_schedule(schedule_id: int) -> dict | None:
 # source 'schedule:<local_id>:<title>'. That IS the run history — no extra
 # table needed, and it already holds the runs from before this endpoint existed.
 # The link back to a schedule is exact: the title is embedded verbatim in the
-# source, so split_part(source, ':', 3) == schedules.title. (A schedule whose
+# source, so the text after the second colon == schedules.title. (A schedule whose
 # title is EDITED would orphan its earlier history — the same trade-off as any
 # name-keyed lookup; the run rows themselves are never lost.)
 #
@@ -481,12 +481,12 @@ def _run_row(row) -> dict:
 
 
 # The scheduled-run rows for one title, newest first. `%%` is a literal % for
-# psycopg's pyformat parameter style. split_part(_ , ':', 3) yields everything
+# psycopg's pyformat parameter style. The substring() yields everything
 # after the second colon, i.e. the title verbatim (titles may contain colons).
 _RUNS_SQL = (
     "SELECT id, local_id, status, result, error, created_at, finished_at, title "
     "FROM tasks WHERE source LIKE 'schedule:%%' "
-    "AND split_part(source, ':', 3) = %s{scope} "
+    "AND substring(source from '^[^:]*:[^:]*:(.*)$') = %s{scope} "
     "ORDER BY created_at DESC, id DESC LIMIT %s"
 )
 
@@ -534,7 +534,7 @@ def _run_total(title: str) -> int:
             scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
                 "SELECT count(*) FROM tasks WHERE source LIKE 'schedule:%%' "
-                f"AND split_part(source, ':', 3) = %s AND ({scope_sql})",
+                f"AND substring(source from '^[^:]*:[^:]*:(.*)$') = %s AND ({scope_sql})",
                 (title, *scope_params),
             )
             return int(cur.fetchone()[0])
@@ -585,14 +585,14 @@ def schedules_snapshot() -> dict:
                 # same-titled schedule would leak its run count and last
                 # result (status + first line) into this caller's list.
                 cur.execute(
-                    "SELECT split_part(source, ':', 3) AS ttl, count(*) FROM tasks "
+                    "SELECT substring(source from '^[^:]*:[^:]*:(.*)$') AS ttl, count(*) FROM tasks "
                     f"WHERE source LIKE 'schedule:%%' AND ({scope_sql}) GROUP BY 1",
                     scope_params,
                 )
                 counts_by_title = {ttl: int(n) for ttl, n in cur.fetchall()}
                 cur.execute(
-                    "SELECT DISTINCT ON (split_part(source, ':', 3)) "
-                    "       split_part(source, ':', 3), created_at, status, result "
+                    "SELECT DISTINCT ON (substring(source from '^[^:]*:[^:]*:(.*)$')) "
+                    "       substring(source from '^[^:]*:[^:]*:(.*)$'), created_at, status, result "
                     f"FROM tasks WHERE source LIKE 'schedule:%%' AND ({scope_sql}) "
                     "ORDER BY 1 ASC, created_at DESC, id DESC",
                     scope_params,
