@@ -187,7 +187,23 @@ class TaskRegistry:
     def __init__(self) -> None:
         self._tasks: dict[str, Task] = {}
         self._lock = threading.Lock()
-        self._counter = itertools.count(1)
+        self._counter: itertools.count | None = None
+
+    def _next_number(self) -> int:
+        # Started on first use, above every id saved before, so a restart never
+        # hands out an id an older message already shows (see
+        # store.highest_local_number). Not at import: tests and tools that
+        # import this never touch the database.
+        if self._counter is None:
+            start = 1
+            try:
+                from orchestrator.tasks import store
+
+                start = store.highest_local_number() + 1
+            except Exception:
+                start = 1
+            self._counter = itertools.count(max(1, start))
+        return next(self._counter)
 
     def create(
         self,
@@ -198,7 +214,7 @@ class TaskRegistry:
         kind: str = "general",
     ) -> Task:
         with self._lock:
-            task_id = f"t{next(self._counter)}"
+            task_id = f"t{self._next_number()}"
             task = Task(
                 id=task_id,
                 title=title.strip(),

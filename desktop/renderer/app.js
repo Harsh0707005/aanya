@@ -4313,9 +4313,20 @@
     if (asst._followedUp.has(id)) return;
     // One reply per helper per conversation, whichever message saw it finish.
     if ($$('#messages-inner > .exchange.follow-up').some((e) => e.dataset.taskId === id)) return;
+    // A later message can hold the same helper (a status question about it).
+    // Only the message that started it replies, or the answer shows twice.
+    const first = $$('#messages-inner .msg-assistant').find(
+      (el) => el._tasks && el._tasks.has(id) && !taskBelongsElsewhere(el, id, event.title)
+    );
+    if (first && first !== asst) return;
     const st = String(event.status || '').toLowerCase();
     const body = st === 'done' ? (event.result || '') : (event.error ? `I couldn’t finish this: ${event.error}` : '');
     if (!String(body).trim()) return;
+    // The same result already shown in a reply on screen: nothing to add.
+    const probe = String(body).replace(/\s+/g, ' ').trim().slice(0, 160);
+    if (probe.length > 40 && $$('#messages-inner .msg-assistant .answer').some(
+      (a) => (a.textContent || '').replace(/\s+/g, ' ').includes(probe.replace(/[*_`#>]/g, '').slice(0, 80))
+    )) return;
     asst._followedUp.add(id);
     const prev = asst.closest('.exchange');
     const userText = prev && prev.querySelector('.msg-user .bubble');
@@ -4402,6 +4413,9 @@
         if (!t.status || isTerminal(t.status) || isMonitorSourced(t)) continue;
         const known = state.tasks.get(id);
         if (known && known.fromHistory) continue;
+        // The same id can name a newer helper elsewhere: not this one.
+        if (known && known.conversation_id && known.conversation_id !== state.currentId) continue;
+        if (known && taskBelongsElsewhere(asst, id, known.title)) continue;
         const h = asst._wl.helpers.get(id);
         if (!h) continue;
         helpers.set(id, h);
@@ -6239,10 +6253,13 @@
         if (!shown || !shown.status || isTerminal(shown.status) || isMonitorSourced(shown)) continue;
         const known = state.tasks.get(id);
         if (known && known.fromHistory) continue;
-        if (known && taskBelongsElsewhere(asst, id, known.title)) continue;
-        if (known && known.conversation_id && known.conversation_id !== state.currentId) continue;
+        const other = known && (taskBelongsElsewhere(asst, id, known.title)
+          || (known.conversation_id && known.conversation_id !== state.currentId));
         let next = null;
-        if (known && known.status && isTerminal(known.status)) {
+        if (other) {
+          // Its id now names a different helper: this one is long gone.
+          if (listedIds) next = { task_id: id, title: shown.title, status: 'interrupted', conversation_id: shown.conversation_id };
+        } else if (known && known.status && isTerminal(known.status)) {
           // It finished while we were not listening: show how it ended.
           next = { ...known, task_id: id };
         } else if (!known && listedIds) {
@@ -6385,7 +6402,7 @@
       }
       const shown = AanyaPlain.publicLine(ev.text || '');
       if (shown && owner && owner === state.currentId) {
-        const asst = findAssistantForTask(id);
+        const asst = findAssistantForTask(id, (state.tasks.get(id) || {}).title);
         if (asst) appendThoughtStep(asst, shown, ev.task_id);
       }
       return;
@@ -6401,7 +6418,7 @@
       if (known) { known.update = ev.text; known.elapsed_seconds = ev.elapsed_seconds; }
       const upOwner = ev.conversation_id || state.taskOwners.get(id);
       if (upOwner && upOwner === state.currentId) {
-        const host = findAssistantForTask(id);
+        const host = findAssistantForTask(id, (known && known.title) || ev.title);
         const t = host && host._tasks && host._tasks.get(id);
         if (t && !isTerminal(t.status)) {
           t.update = ev.text;
@@ -6425,7 +6442,7 @@
       }
       const logOwner = ev.conversation_id || state.taskOwners.get(id);
       if (logOwner && logOwner === state.currentId) {
-        const host = findAssistantForTask(id);
+        const host = findAssistantForTask(id, (t && t.title) || ev.title);
         if (host && host._wl && logLine) host._wl.helperLog(id, logLine);
         scheduleLiveTail();
       }

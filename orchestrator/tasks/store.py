@@ -392,6 +392,28 @@ def recent_tasks(
         conn.close()
 
 
+def highest_local_number() -> int:
+    """The largest N among every saved "tN" id, whoever's and whenever. A new
+    process starts counting above it, so an id never names two tasks: before
+    this, a restart reused t1, t2... and a new helper's progress landed on an
+    older message that had a helper with the same id. 0 when unknown."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(MAX(substring(local_id from 2)::bigint), 0) FROM tasks "
+                "WHERE local_id ~ '^t[0-9]{1,15}$'"
+            )
+            row = cur.fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
 def find_by_local_id(local_id: str) -> dict | None:
     """Most recent persisted row matching this process-local id (e.g. 't1') —
     local_id is only unique WITHIN one process lifetime, so this is a
