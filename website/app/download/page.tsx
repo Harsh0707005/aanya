@@ -1,6 +1,5 @@
 "use client";
 
-import { PRELAUNCH } from "@/lib/launch";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
@@ -544,10 +543,6 @@ export default function DownloadPage() {
                 {(session.user.display_name || "").trim() || session.user.email}
                 {" · "}
                 <a href="/account">Your account</a>
-              </>
-            ) : session.status === "signed_out" && PRELAUNCH ? (
-              <>
-                Not invited yet? <a href="/waitlist">Join the waitlist</a>
               </>
             ) : session.status === "signed_out" ? (
               <>

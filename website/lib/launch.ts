@@ -4,4 +4,4 @@
  * the header shows no "Sign in". /login still works by direct URL so admins
  * can reach /admin. Flip to false at release.
  */
-export const PRELAUNCH = true;
+export const PRELAUNCH = false;

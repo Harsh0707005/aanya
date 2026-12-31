@@ -86,3 +86,11 @@ def _fresh_auth_throttles():
     except Exception:
         pass
     yield
+
+
+@pytest.fixture(autouse=True)
+def _approval_queue_on_by_default(monkeypatch):
+    """Most auth tests walk the approval flow (sign up pending, admin approves),
+    so the suite runs with AANYA_SIGNUP_APPROVAL on. The product default is open
+    sign-up; tests of that delete the variable (tests/test_open_signup.py)."""
+    monkeypatch.setenv("AANYA_SIGNUP_APPROVAL", "1")

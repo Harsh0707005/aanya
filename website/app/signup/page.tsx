@@ -1,8 +1,5 @@
 "use client";
 
-import { PRELAUNCH } from "@/lib/launch";
-import ToWaitlist from "@/components/ToWaitlist";
-
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import SiteHeader from "@/components/SiteHeader";
@@ -23,11 +20,7 @@ type FieldErrors = {
 
 type DoneState = { kind: "pending"; message: string };
 
-export default function SignupPageGate() {
-  return PRELAUNCH ? <ToWaitlist /> : <SignupPage />;
-}
-
-function SignupPage() {
+export default function SignupPage() {
   const session = useSession();
   const router = useRouter();
   const [email, setEmail] = useState("");
@@ -112,12 +105,11 @@ function SignupPage() {
         <div className="wrap auth-wrap">
           {done?.kind === "pending" ? (
             <div className="auth-card">
-              <p className="eyebrow">Invitation received</p>
-              <h1>Thank you — your invitation is in.</h1>
+              <p className="eyebrow">Account created</p>
+              <h1>Thanks — you&apos;re almost in.</h1>
               <p className="auth-lede">
-                We&apos;ve got your details. aanya is invite-only right now, so
-                we&apos;ll be in touch as soon as your account is approved.
-                Nothing else to do for now.
+                Your account needs a quick check before you can sign in.
+                We&apos;ll email you as soon as it&apos;s ready.
               </p>
               <p className="form-notice">{done.message}</p>
             </div>

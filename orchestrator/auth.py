@@ -20,9 +20,10 @@ the top" convention this codebase already uses e.g. in `chat_api.py`), and is
 cheap — the module is already fully loaded by the time any of these routes
 actually run.
 
-**Invite-only signup.** New accounts are created `pending` (no session
-token) until an admin approves them. Emails listed in `AANYA_ADMIN_EMAILS`
-are auto-approved as active admins and do get a session immediately.
+**Open signup.** New accounts are active at once and get a session. With
+AANYA_SIGNUP_APPROVAL=1 they are created `pending` instead (no session token)
+until an admin approves them. Emails listed in `AANYA_ADMIN_EMAILS` are always
+active admins.
 Structured stderr events `user.signup_pending` / `user.signup_auto_approved`
 are also emitted to ``notify.emit`` for transactional email (soft-fail —
 never blocks or breaks signup when email is unavailable).

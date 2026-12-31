@@ -308,9 +308,16 @@ _USER_SELECT = (
 )
 
 
+def signup_needs_approval() -> bool:
+    """True when new accounts must wait for an admin (AANYA_SIGNUP_APPROVAL=1).
+    Off by default: anyone who signs up can use aanya straight away."""
+    return (os.environ.get("AANYA_SIGNUP_APPROVAL") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def create_user(email: str, password: str, display_name: str = "") -> dict:
-    """Create an account. New accounts are `pending` unless the email is in
-    AANYA_ADMIN_EMAILS (then active + is_admin). Raises EmailTakenError on a
+    """Create an account. Active at once (approved_at = now) unless
+    AANYA_SIGNUP_APPROVAL is on, in which case it is `pending`; emails in
+    AANYA_ADMIN_EMAILS are always active and is_admin. Raises EmailTakenError on a
     duplicate (case-insensitive) email, ConnectionError if the store is
     unreachable."""
     email_norm = (email or "").strip().lower()
@@ -320,11 +327,14 @@ def create_user(email: str, password: str, display_name: str = "") -> dict:
     uid = uuid.uuid4()
     pw_hash = hash_password(password)
     is_admin_email = email_norm in _admin_emails()
-    status = "active" if is_admin_email else "pending"
+    # Open sign-up: every new account is active at once. AANYA_SIGNUP_APPROVAL=1
+    # brings back the approval queue (new accounts wait as `pending`).
+    active = is_admin_email or not signup_needs_approval()
+    status = "active" if active else "pending"
     is_admin = bool(is_admin_email)
     try:
         with conn.cursor() as cur:
-            if is_admin_email:
+            if active:
                 cur.execute(
                     "INSERT INTO users (id, email, password_hash, display_name, status, "
                     "is_admin, approved_at) "

@@ -432,6 +432,74 @@ def _render_approved(user: dict) -> tuple[str, str, str]:
     return subject, _wrap_html(subject, body), text
 
 
+def _render_welcome(user: dict) -> tuple[str, str, str]:
+    """Sent the moment someone signs up: their account is ready to use."""
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name, quote=False)
+    subject = "welcome to aanya"
+    url = _DOWNLOAD_URL
+    body = (
+        _p(f"hi {name_html},")
+        + _p(
+            "your account is ready. download aanya for your computer at the "
+            "link below. that page always has the current release."
+        )
+        + _cta_button(url, "download aanya")
+        + _p(
+            f'<a href="{html_lib.escape(url, quote=True)}" '
+            f'style="color:#a8641f;text-decoration:underline;word-break:break-all;">'
+            f"{html_lib.escape(url, quote=False)}</a>"
+        )
+        + _p("sign in with the email address and password you just signed up with.")
+        + _signoff()
+    )
+    text = (
+        f"hi {name},\n\n"
+        "your account is ready. download aanya for your computer at the link "
+        "below. that page always has the current release.\n\n"
+        f"download aanya: {url}\n\n"
+        "sign in with the email address and password you just signed up with.\n\n"
+        "aanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
+def _render_signup_admin(user: dict) -> tuple[str, str, str]:
+    """Tell the operator someone signed up (no action needed)."""
+    name = str(user.get("display_name") or "").strip() or "someone"
+    email = _user_email(user)
+    subject = f"new sign-up: {name}"
+    rows = [("name", name), ("email", email)]
+    table = "".join(
+        f'<tr><td style="padding:6px 16px 6px 0;color:#8a8474;font-size:14px;">{k}</td>'
+        f'<td style="padding:6px 0;color:#1b1812;font-size:15px;">{html_lib.escape(v, quote=False)}</td></tr>'
+        for k, v in rows
+    )
+    body = (
+        _p("someone just signed up. their account is already active.")
+        + f'<table role="presentation" cellspacing="0" cellpadding="0" border="0">{table}</table>'
+    )
+    text = "someone just signed up. their account is already active.\n\n" + "\n".join(f"{k}: {v}" for k, v in rows)
+    return subject, _wrap_html(subject, body), text
+
+
+def send_welcome(user: dict, account_name: str | None = None) -> dict:
+    email = _user_email(user)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_welcome(user if isinstance(user, dict) else {})
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
+def send_signup_admin(user: dict, account_name: str | None = None) -> dict:
+    to = (os.environ.get("AANYA_ONBOARDING_NOTIFY_TO") or os.environ.get("AANYA_WAITLIST_NOTIFY_TO")
+          or "owner@example.com").strip()
+    subject, html, text = _render_signup_admin(user if isinstance(user, dict) else {})
+    return send_email(to, subject, html, text=text, account_name=account_name)
+
+
 def _render_declined(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
     name_html = html_lib.escape(name, quote=False)
@@ -1037,7 +1105,12 @@ def _handler_signup_pending(*, user: dict, account_name: str | None = None, **_k
 
 
 def _handler_signup_auto_approved(*, user: dict, account_name: str | None = None, **_kw) -> dict:
-    return send_signup_received(user, account_name=account_name)
+    result = send_welcome(user, account_name=account_name)
+    try:
+        send_signup_admin(user, account_name=account_name)
+    except Exception:
+        pass
+    return result
 
 
 def _handler_approved(*, user: dict, account_name: str | None = None, **_kw) -> dict:

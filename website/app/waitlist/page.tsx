@@ -1,38 +1,20 @@
-import type { Metadata } from "next";
-import SiteHeader from "@/components/SiteHeader";
-import WaitlistForm from "@/components/WaitlistForm";
-import OfferBanner from "@/components/OfferBanner";
+"use client";
 
-export const metadata: Metadata = {
-  title: "Join the waitlist — aanya",
-  description: "Get aanya early. Tell us your name, email and what you use, and we'll reach out as soon as she's ready.",
-};
+import { useEffect } from "react";
 
+/** The waitlist is closed: anyone can create an account now. Old links and
+ * emails that point here land on sign-up. */
 export default function WaitlistPage() {
+  useEffect(() => {
+    window.location.replace("/signup/");
+  }, []);
   return (
-    <>
-      <a className="skip" href="#main">
-        Skip to content
-      </a>
-      <SiteHeader />
-      <main id="main" className="wl-page">
-        <div className="wrap">
-          <OfferBanner />
-        </div>
-        <div className="wrap wl-wrap">
-          <WaitlistForm />
-          <aside className="wl-side" aria-label="What you're signing up for">
-            <p className="eyebrow">What you get</p>
-            <ul>
-              <li><b>Talk to her.</b> Say “aanya” and ask.</li>
-              <li><b>Point and ask.</b> “What's this?” about anything on screen.</li>
-              <li><b>Teach her once.</b> Show a task, she does it after.</li>
-              <li><b>Monitors.</b> She watches, and tells you the moment.</li>
-              <li><b>Your apps.</b> Over a thousand, one click each.</li>
-            </ul>
-          </aside>
-        </div>
-      </main>
-    </>
+    <main className="wl-page">
+      <div className="wrap">
+        <p>
+          No waitlist anymore. <a href="/signup/">Create your account</a> and download aanya.
+        </p>
+      </div>
+    </main>
   );
 }

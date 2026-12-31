@@ -9,7 +9,7 @@ const HOME_LINKS: SiteHeaderLink[] = [
   { href: "#capabilities", label: "What she does" },
   { href: "#day", label: "A day" },
   { href: "#memory", label: "Memory" },
-  { href: "/waitlist", label: "Join the waitlist", className: "nav-cta" },
+  { href: "/download", label: "Download", className: "nav-cta" },
 ];
 
 const Arrow = () => (
@@ -104,9 +104,12 @@ export default function HomePage() {
                 Talk to her. Point at things. Show her once. She does the work in your apps, and remembers.
               </p>
               <div className="cta-row">
-                <a className="btn btn-primary" href="/waitlist">
-                  Join the waitlist
+                <a className="btn btn-primary" href="/download">
+                  Download aanya
                   <Arrow />
+                </a>
+                <a className="btn btn-ghost" href="/signup">
+                  Create an account
                 </a>
               </div>
             </div>
@@ -370,20 +373,20 @@ export default function HomePage() {
           </div>
         </section>
 
-        {/* ============ WAITLIST ============ */}
-        <section className="closing" id="waitlist-cta">
+        {/* ============ GET HER ============ */}
+        <section className="closing" id="get-aanya">
           <div className="wrap closing-inner reveal">
             <p className="closing-line">Most AI is a nice voice in a box.</p>
-            <h2>Get her before everyone else does.</h2>
-            <p className="closing-sub">We&apos;re letting people in a few at a time. Tell us what you use.</p>
-            <div className="os-picks" role="group" aria-label="Join the waitlist for">
-              <a className="os-pick" href="/waitlist?os=mac">Mac</a>
-              <a className="os-pick" href="/waitlist?os=windows">Windows</a>
-              <a className="os-pick" href="/waitlist?os=linux">Linux</a>
+            <h2>Get her on your computer.</h2>
+            <p className="closing-sub">Free to start. Pick your computer, create an account, and you&apos;re in.</p>
+            <div className="os-picks" role="group" aria-label="Download aanya for">
+              <a className="os-pick" href="/download?os=mac">Mac</a>
+              <a className="os-pick" href="/download?os=windows">Windows</a>
+              <a className="os-pick" href="/download?os=linux">Linux</a>
             </div>
             <div className="cta-row">
-              <a className="btn btn-primary" href="/waitlist">
-                Join the waitlist
+              <a className="btn btn-primary" href="/download">
+                Download aanya
                 <Arrow />
               </a>
             </div>
@@ -398,7 +401,8 @@ export default function HomePage() {
             <p>Your personal assistant. She has her own account, and her own voice.</p>
           </div>
           <ul className="footer-links">
-            <li><a href="/waitlist">Waitlist</a></li>
+            <li><a href="/download">Download</a></li>
+            <li><a href="/login">Sign in</a></li>
             <li><a href="/privacy-policy/">Privacy</a></li>
             <li>
               <a href="https://x.com/sheisaanya" rel="me noopener" target="_blank">
