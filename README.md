@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Harsh0707005/aanya/releases/latest">Download</a> ·
   <a href="#run-it-from-source">Run from source</a> ·
   <a href="ARCHITECTURE.md">How it works</a>
 </p>
@@ -62,6 +63,23 @@ aanya is not tied to one AI company. The core talks to a small provider interfac
 **DeepSeek · OpenAI · Anthropic · Google Gemini · xAI Grok**
 
 Pick one in `.env`, switch per request ("ask gemini for this"), or let her choose by role: a capable model for judgment, a cheap one for small internal steps. With prompt caching, everyday use costs cents.
+
+## Download
+
+Grab the latest build from **[Releases](https://github.com/Harsh0707005/aanya/releases/latest)**:
+
+| Platform | File |
+|---|---|
+| **macOS** (Apple silicon, macOS 13+) | `aanya-desktop-<version>-arm64.dmg` |
+| **Windows** (10 and 11, x64) | `aanya-desktop-<version>-x64-setup.exe` |
+| **Linux** (x86_64, any distro) | `aanya-desktop-<version>-x86_64.AppImage` |
+| **Android** | `aanya-<version>.apk` |
+
+Each release lists a SHA-256 checksum for every file. The desktop app updates itself when a new version is out.
+
+The desktop app connects to a brain server. To run your own, see [Run it from source](#run-it-from-source).
+
+> **First launch on macOS:** the app is signed but not notarized yet, so macOS may refuse to open it the first time. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only need to do this once.
 
 ## Platforms
 
