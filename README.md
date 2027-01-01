@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="brand/generated/mark-on-light.png" width="96" alt="aanya">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/generated/mark-on-dark.png">
+    <img src="brand/generated/mark-on-light.png" width="110" alt="aanya">
+  </picture>
 </p>
 
 <h1 align="center">aanya</h1>
