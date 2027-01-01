@@ -11,8 +11,6 @@
 </p>
 
 <p align="center">
-  <a href="https://doitaanya.com">Website</a> ·
-  <a href="https://doitaanya.com/download">Download</a> ·
   <a href="#run-it-from-source">Run from source</a> ·
   <a href="ARCHITECTURE.md">How it works</a>
 </p>
