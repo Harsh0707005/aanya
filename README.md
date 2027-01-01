@@ -14,7 +14,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Harsh0707005/aanya/releases/latest">Download</a> ·
   <a href="#run-it-from-source">Run from source</a> ·
   <a href="ARCHITECTURE.md">How it works</a>
 </p>
@@ -69,9 +68,7 @@ Pick one in `.env`, switch per request ("ask gemini for this"), or let her choos
 
 ## Download
 
-**Desktop (Mac, Windows, Linux):** for now, run it from source ([below](#run-it-from-source)). Ready-made desktop builds will be published in [Releases](https://github.com/Harsh0707005/aanya/releases) once they can connect to a brain you run yourself.
-
-**Android:** the app is in [Releases](https://github.com/Harsh0707005/aanya/releases/latest).
+Ready-made apps (Mac, Windows, Linux, Android) will be published in [Releases](https://github.com/Harsh0707005/aanya/releases) once they can connect to a brain you run yourself. For now, run aanya from source ([below](#run-it-from-source)).
 
 ## Platforms
 
