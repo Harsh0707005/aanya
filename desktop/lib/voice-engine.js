@@ -4,7 +4,7 @@
  * Built-in Electron voice engine: mic + wake + endpointing in main,
  * STT / brain / TTS via the remote aanya-server.
  *
- * See VOICE_IN_DMG.md. One echo-cancelled mic (AGC off). The wake scorer
+ * See docs/voice-in-dmg.md. One echo-cancelled mic (AGC off). The wake scorer
  * reads that same stream and stays muted while she speaks — that is the
  * primary self-trigger guard. The stream stays open during playback so a
  * real interruption can barge in on the residual Chromium did not cancel.

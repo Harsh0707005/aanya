@@ -201,7 +201,7 @@ immediately and fails any pending futures with a clear error.
 | `orchestrator/tools/device_remote.py` | explicit one-shot on a named device |
 | `desktop/lib/device-link.js` (+ `device-media.js`, `device-browser.js`) | Electron client: dials `/device/ws`, sends `hello`, handles `call`/`ping`, replies with `result`/`heartbeat` — default path after sign-in; no SSH |
 
-See also `DEVICE_BRIDGE_REPORT.md` (legacy SSH bridge evidence; superseded
+See also `docs/device-bridge-report.md` (legacy SSH bridge evidence; superseded
 for normal users by this link).
 
 ## Machines running aanya's agent

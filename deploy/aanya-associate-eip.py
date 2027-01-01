@@ -19,13 +19,30 @@ attached) policy granting at least:
     ec2:DescribeAddresses
 (ec2:DisassociateAddress is convenient but not required by this script.)
 
-Set AANYA_EIP below to the Elastic IP this deployment should hold onto.
+The Elastic IP to hold onto comes from AANYA_EIP: the environment first, then
+the AANYA_EIP= line in /opt/aanya/.env. With neither set the script does nothing.
 """
+import os
 import sys
 import time
 import urllib.request
 
-EIP = "203.0.113.10"
+
+
+def _configured_eip() -> str:
+    value = os.environ.get("AANYA_EIP", "").strip()
+    if value:
+        return value
+    try:
+        for line in open("/opt/aanya/.env", encoding="utf-8"):
+            if line.strip().startswith("AANYA_EIP="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+EIP = _configured_eip()
 IMDS = "http://169.254.169.254/latest"
 
 
@@ -45,6 +62,9 @@ def _token() -> str:
 
 
 def main() -> int:
+    if not EIP:
+        print("[aanya-eip] AANYA_EIP is not set; nothing to do")
+        return 0
     import boto3
 
     token = _token()

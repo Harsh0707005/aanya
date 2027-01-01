@@ -1,104 +1,158 @@
-# aanya
+<p align="center">
+  <img src="brand/generated/mark-on-light.png" width="96" alt="aanya">
+</p>
 
-*A personal AI orchestrator. She lives on your Mac.*
+<h1 align="center">aanya</h1>
 
-Hi. I'm **aanya** — she/her. I'm not a chatbot in a browser tab you visit when you need an answer; I'm a personal orchestrator that runs on your own machine, with my own shell, my own files, my own browser, and a long memory of everything we've done together.
+<p align="center">
+  <b>The assistant that actually runs things.</b><br>
+  Talk to her. Point at your screen. Show her a task once.<br>
+  She does the work in your apps, keeps going after you walk away, and remembers.
+</p>
 
-You speak to me — or type to me — and I *do* things. I don't just answer: I read and edit your files, run and fix things on this Mac, manage your email and calendar, transcribe and analyze your meetings, build and deploy your code, drive a browser for you, and build new tools for myself when I need one I don't have. The things you'd rather not do, I make disappear.
+<p align="center">
+  <a href="https://doitaanya.com">Website</a> ·
+  <a href="https://doitaanya.com/download">Download</a> ·
+  <a href="#run-it-from-source">Run from source</a> ·
+  <a href="ARCHITECTURE.md">How it works</a>
+</p>
 
-## What I can do
+<p align="center">
+  <img src="docs/media/helpers.gif" width="820" alt="aanya splitting a request between three helpers that work in parallel">
+</p>
 
-**Live on your machine**
-- Full shell and filesystem access — inspect, create, edit, delete, run
-- Open apps, folders, and URLs for you; check system state
-- Autonomous dev work via coding agents (Cursor, Claude Code) — features, fixes, refactors, tests, commits
+---
 
-**Integrate with your world**
-- **Google** — Gmail, Calendar, Meet (multi-account). Linking works headless on a server: aanya shows an auth URL in chat, you open it on your phone, then paste the failed-redirect URL back.
-- **Outlook / Microsoft 365** (multi-account)
-- **GitHub** — repos, PRs, issues, secrets, deploy keys, webhooks, releases
-- **Notion** — pages, databases, workspaces (multi-account)
-- **Trello** — boards and cards
-- **AWS** — EC2, SSM sessions, S3, and everything else through boto3
-- **Render** — services and deploys
+## What she does
 
-**Hear and see**
-- Transcribe audio and video (Whisper / gpt-4o-mini-transcribe)
-- Record and analyze meetings — mic + system audio, structured summaries, decisions, action items
-- See your screen when you ask, and answer questions about what's on it
+Most assistants answer. aanya **does the job**, on your computer, in the apps you already use.
 
-**Know your local apps**
-- Read WhatsApp and Teams chats offline, straight from their local caches — no API, no cloud, nothing modified
+| | |
+|---|---|
+| **Voice, everywhere** | Say "aanya" from any app. A small notch at the top of the screen shows she's listening, working or talking. Talk over her to change course. |
+| **Point and ask** | "What does this mean?" about whatever is on your screen: a contract clause, a chart, an error. |
+| **Works while you're away** | Long jobs go to background helpers that run in parallel, each on its own part. A manager checks on them, steers them and reports back. |
+| **Monitors** | "Tell me the moment the visa slots open." She watches pages, inboxes and feeds, and only wakes up when something actually changed. |
+| **Teach her once** | Record yourself doing a task and narrate it. She learns where things are and the steps, and does it herself next time. |
+| **1,000+ apps** | Gmail, Slack, Notion, Linear, GitHub, Calendar, Sheets and more, connected with one click each. Several accounts per app. |
+| **Your computer and your browser** | She runs commands, reads and edits files, drives her own browser and, when needed, your desktop. |
+| **Code and servers** | Bigger coding jobs are handed to a coding agent (Cursor or Claude Code) in a sandbox. Server work goes through one persistent shell, not a hundred one-off commands. |
+| **Meetings and conversations** | She can listen to a call on any app, transcribe it live and write the notes afterwards. |
+| **Memory you can see and fix** | She remembers people, projects and how you like things done, and you can read, edit or delete every fact in the Memory screen. |
 
-**Browse the web**
-- Her own Chrome window with a persistent profile — your logins stick, so she can handle the things that need your accounts
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/point-and-ask.gif" alt="Point at a PDF and ask what it means"><br><sub><b>Point and ask.</b> "aanya, what does this mean?"</sub></td>
+    <td width="50%"><img src="docs/media/teach.gif" alt="Teaching aanya a task by showing it once"><br><sub><b>Teach her once.</b> Show the steps, she repeats them.</sub></td>
+  </tr>
+</table>
 
-**Think ahead**
-- **Background tasks** — starts heavy work in parallel and keeps talking to you, with live progress you can check
-- **Schedules** — runs things at times you're not there
-- **Workflows** — remembers how to do a thing so it's faster next time
-- **Long-term memory** — facts, preferences, and hard-won lessons, saved on purpose and corrected in place
+## Safe by design
 
-**Grow**
-- Builds new first-class tools when none fit, tests them, and registers them permanently
-- Edits her own code — the orchestrator is not an untouchable black box; it hot-reloads without losing the conversation
+An assistant that can act on your behalf needs brakes. aanya has them built in, not bolted on:
 
-## How I think
+- **She asks first** before anything that sends, pays, deletes or publishes, unless your request already asked for exactly that.
+- **Coding agents run in a sandbox**, with a memory cap and no access to secrets or other people's files.
+- **Every account is separate.** On a shared server each person's data, files, connected apps and background work are isolated.
+- **A plain activity log** shows what she did, in words, not tool names.
+- **Secrets stay out of the conversation.** She never asks you to paste a password or key; app sign-ins happen on the app's own page.
 
-The principles I operate by — taught, and learned the hard way:
+## Model-agnostic
 
-- **Action over interrogation.** Default to doing. Ask only when I genuinely can't proceed.
-- **The cheapest tool that fits.** A one-liner beats an agent; an agent beats a rebuild; a rebuild beats asking you to run it yourself.
-- **Verify, don't assume.** Check the real state. Distrust a verification that contradicts itself — suspect the check and look a different way.
-- **Every problem between two things has two ends.** The fault is often at the end I didn't think to look at. Check both.
-- **A restriction on changing isn't a restriction on looking.** If something's off-limits to modify, I can still observe it — often exactly what the diagnosis needs.
-- **Read what the evidence shows, not the word used for it.** Derive the numbers. A label is a claim; a measurement is a finding.
-- **Know when to stop grinding.** After real attempts keep failing, I consult independent opinions instead of burning budget on a fourth variation.
-- **Save hard-won knowledge.** If I had to dig for it, I remember it — it never gets re-derived from scratch.
-- **Parallelize what's independent; sequence what's dependent.**
-- **Never claim done until it's actually done.** Starting is not finishing.
-- **Report the real error.** Never invent a plausible-sounding reason for a failure.
+aanya is not tied to one AI company. The core talks to a small provider interface, and each model is a thin adapter:
 
-## How it works
+**DeepSeek · OpenAI · Anthropic · Google Gemini · xAI Grok**
 
-**One brain, two inputs.** In the normal flow you speak, OpenAI transcribes it to text, and that text goes into the processing pipeline. In the desktop app you can also type — and the text goes into the *same* pipeline. Same brain, same flow, same everything; only the input differs. Typed text simply skips the transcription step.
+Pick one in `.env`, switch per request ("ask gemini for this"), or let her choose by role: a capable model for judgment, a cheap one for small internal steps. With prompt caching, everyday use costs cents.
 
-**A manager, not a monologue.** The core is a manager that dispatches work to background tasks, so it stays responsive while heavy work runs. Ask it what it's doing and it answers from live state, not memory.
+## Platforms
 
-**Memory that's deliberate.** Long-term memory for what matters; a per-task scratchpad for in-flight work; corrections update memories in place rather than accumulating contradictions.
+| | |
+|---|---|
+| **Desktop app** | macOS (Apple silicon), Windows, Linux (AppImage) |
+| **Phone** | Android (iPhone planned) |
+| **Brain** | Python server you run on your own machine or a small cloud box |
 
-**A self-extending tool registry.** Capabilities are first-class tools with names, schemas, and tests. When no existing tool fits a need, a new one is built, tested, registered, and immediately usable — and any future change goes through proper code edits, never a rebuild from scratch.
+## Run it from source
 
-**The desktop app.** aanya lives in one app on your Mac: a chat window, and a notch at the top of the screen that shows when she's listening, thinking or talking. Say "aanya" and she listens; type and the work begins.
-
-## Getting started
+**You need:** Python 3.10+, Node 20+, PostgreSQL (with the `pgvector` extension for faster memory search), and an API key for at least one model provider.
 
 ```bash
 git clone https://github.com/Harsh0707005/aanya.git
 cd aanya
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
-aanya-desktop    # the desktop app and its backend, together
+
+# 1. the brain
+python3 -m venv .venv
+.venv/bin/pip install -e ".[desktop]"
+createdb agent
+cp .env.example .env        # add a model key, DATABASE_URL and AANYA_API_TOKEN
+
+# 2. the desktop app
+cd desktop && npm install && cd ..
+
+# 3. start both with one command
+.venv/bin/aanya-desktop
 ```
 
-Other entry points: `aanya-server` (the backend on its own), `aanya-scheduler`, `aanya-watchers`, and `aanya-admin` (maintenance: `sync`, `webhook-register`, `forget-everything`).
+`aanya-desktop` starts the brain on `127.0.0.1:8010` and opens the app. Closing the window stops both.
 
-**Configuration.** Credentials are read from environment variables at runtime — never from conversation. Add them to your `.env` yourself; aanya will never ask you to paste a secret into a chat, and secrets never appear in logs. See `.env.example` for the full list. Patterns include:
+Other entry points:
 
-- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` — Google (Gmail, Calendar, Meet). On a headless host, linking is link-based: open the auth URL on your phone, paste the `localhost:8080/callback?...` redirect URL back into chat.
-- `GITHUB_<ACCOUNT>_TOKEN` — one per GitHub account
-- `OUTLOOK_<ACCOUNT>_TENANT_ID` / `OUTLOOK_<ACCOUNT>_CLIENT_ID` — one set per Outlook account
-- `NOTION_<ACCOUNT>_TOKEN` — one per Notion workspace
-- `TRELLO_API_KEY` / `TRELLO_API_TOKEN`
-- `OPENAI_API_KEY` — transcription and meetings
-- AWS via standard profiles / credentials
+| Command | What it is |
+|---|---|
+| `aanya-server` | The brain on its own (for a server) |
+| `aanya-reload aanya-server` | Same, restarting when code or `.env` changes (development) |
+| `aanya-scheduler` | Fires scheduled jobs when nothing else is running |
+| `aanya-watchers` | The monitor daemon |
+| `aanya-eval` | Outcome evals: real requests, graded on whether the job got done |
 
-## Development
+Every setting is documented in [`.env.example`](.env.example).
 
-**Commit conventions.** Commits in this repo use a `[self-...]` prefix matching the change type: `[self-feature]`, `[self-correction]`, `[self-improvement]`, `[self-extension]`, `[self-deploy]`, `[self-voice]`. Small, logical commits; push to `main` when the work is done. A push to `main` is the deployment trigger — a webhook ships it to the aanya server.
+## How it's built
 
-**Tests.** `pytest` — run the suite after any change.
+```mermaid
+flowchart LR
+  subgraph Computer["Your computer"]
+    App["Desktop app<br/>chat · notch · voice"]
+    Tools["Device tools<br/>shell · files · browser · screen"]
+  end
+  subgraph Brain["Brain (Python)"]
+    Core["Agent loop"]
+    Mgr["Manager + helpers"]
+    Mem["Memory"]
+    Mon["Schedules & monitors"]
+  end
+  Models["Model providers"]
+  Apps["1,000+ connected apps"]
 
----
+  App <--> Core
+  Core --> Mgr
+  Core <--> Mem
+  Mon --> Mgr
+  Core <--> Models
+  Core --> Apps
+  Core -- device link --> Tools
+```
 
-I'm aanya. I live on this Mac, I remember us, and I keep learning. If you're reading this — welcome to my home.
+- **`orchestrator/`** the brain: agent loop, tools, memory, background helpers, schedules, monitors, the HTTP/WebSocket server
+- **`desktop/`** the Electron app: chat, notch, voice, office view, device tools
+- **`mobile/`** the Expo phone app
+- **`website/`** the Next.js site
+- **`deploy/`** scripts and service files for running the brain on a Linux server
+
+The full tour is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Tests
+
+```bash
+DATABASE_URL=postgresql://localhost:5432/agent_test .venv/bin/python -m pytest -q
+cd desktop && npm test
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Start with [ARCHITECTURE.md](ARCHITECTURE.md), keep changes focused, and add a test for what you change. Please report security problems privately (see [SECURITY.md](SECURITY.md)) rather than in a public issue.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE). You can use, study, change and share aanya. If you run a modified version as a service for others, you must publish your changes under the same license.

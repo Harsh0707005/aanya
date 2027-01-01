@@ -11,5 +11,5 @@ with no Python, no venv, and no repo checkout.
 
 They are vendored (not downloaded at runtime) because:
 1. The wake detector must be local (always-on, low latency, trained model).
-2. Bit-exact parity with the Python path was already proved against these exact files (`VOICE_IN_DMG.md`).
+2. Bit-exact parity with the Python path was already proved against these exact files (`docs/voice-in-dmg.md`).
 3. Packaging puts them under `Contents/Resources/wake/` via `extraResources` so the native onnxruntime binding can read them from disk (outside `app.asar`).

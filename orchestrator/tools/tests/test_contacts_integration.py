@@ -14,6 +14,7 @@ forget_memory.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -469,12 +470,19 @@ def test_dedupe_across_stores(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Live AddressBook on this Mac (skip if unavailable)
+# Live AddressBook on this Mac: opt-in (AANYA_LIVE_CONTACTS_TEST=1), since it
+# reads the real address book of whoever runs it.
 # ---------------------------------------------------------------------------
 
+_live = pytest.mark.skipif(
+    not os.environ.get("AANYA_LIVE_CONTACTS_TEST"),
+    reason="reads the real address book; set AANYA_LIVE_CONTACTS_TEST=1 to run",
+)
 
-def test_live_get_status_and_search_mumi():
-    """Runs against the real local AddressBook — expect ~192 contacts."""
+
+@_live
+def test_live_get_status_and_search():
+    """Runs against the real local AddressBook."""
     ci._HOME_OVERRIDE = None
     ab = Path.home() / "Library" / "Application Support" / "AddressBook"
     if not ab.is_dir():
@@ -487,14 +495,10 @@ def test_live_get_status_and_search_mumi():
     assert "Total unique contacts:" in status
     m = re.search(r"Total unique contacts:\s*(\d+)", status)
     assert m, status
-    count = int(m.group(1))
-    assert 150 <= count <= 250, f"unexpected contact count: {count}\n{status}"
-
-    search = ci._contacts_integration(action="search", query="meher")
-    assert "Meher" in search
-    assert "+91" in search or "97148" in search
+    assert int(m.group(1)) > 0, status
 
 
+@_live
 def test_live_sync_then_memory_search(tmp_path, monkeypatch):
     """Sync writes memories findable via content — real AddressBook sample."""
     ci._HOME_OVERRIDE = None
